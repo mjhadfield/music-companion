@@ -21,9 +21,10 @@ from rapidfuzz import fuzz, process
 import dupes
 import mbcache
 import merge
+import releases
 import singles
 from api.core import ApiError, read_conn, route, write_tx
-from common import WRONG_MBID_MARK
+from common import WRONG_MBID_MARK, credit_mismatch, release_group_for
 from titles import base_key, normalize_artist_name
 
 TABLE = {"artist": "artists", "album": "albums", "song": "songs"}
@@ -217,7 +218,7 @@ def _flag_doubtful_artists(c, items) -> None:
             list(new)):
         rg = json.loads(detail).get("releaseGroup") or {}
         new[artist_id]["warning"] = (f"MusicBrainz credits one of their editions to “{rg.get('artistCredit') or 'another artist'}” — "
-                                     f"the MBID Last.fm gave this artist may be wrong (see the Check item).")
+                                     f"the MBID the import gave this artist may be wrong (see the Check item).")
 
 
 def _collapse_repeats(items) -> list:
@@ -418,6 +419,116 @@ def apply_holding(req):
     return {"holdingId": row[1], "applied": list(edit["changes"]), "undo": {"kind": "batch", "id": undo}}
 
 
+@route("POST", "/api/imports/resolve-release", mutating=True)
+def resolve_release(req):
+    """Politely look up one unresolved_release Inbox item on MusicBrainz (paced <=1 req/s, cached
+    in mb_cache, network outside any write transaction) and apply the result safely:
+      - not on MusicBrainz -> updates why so it won't claim a future import will retry it;
+      - credited to another artist -> settles this item and raises release-credited-elsewhere;
+      - release group already held by another album -> settles this item and raises mbid_clash
+        so the user can review and merge;
+      - clean match -> links album_releases, sets albums.mbid via merge.edit_entity if NULL
+        (journaled & undoable), and settles all open unresolved_release items for that release."""
+    event_id = req.int("eventId", required=True)
+    with read_conn() as c:
+        row = c.execute(
+            "SELECT e.run_id, r.source, e.kind, e.entity_type, e.entity_id, e.detail_json, e.reviewed_at "
+            "FROM import_events e JOIN import_runs r ON r.id = e.run_id WHERE e.id = ?", (event_id,),
+        ).fetchone()
+        if not row or row[2] != "unresolved_release":
+            raise ApiError("that item isn't an unresolved release", 404)
+        if row[6]:
+            raise ApiError("already reviewed", 409)
+        run_id, source, _kind, _et, album_id, detail_raw, _rev = row
+        detail = json.loads(detail_raw or "{}")
+        release_mbid = (detail.get("release") or "").strip()
+        if not release_mbid:
+            raise ApiError("that item has no release MBID to look up", 400)
+        al = c.execute("SELECT id, artist_id, title, mbid FROM albums WHERE id = ?", (album_id,)).fetchone() if album_id else None
+        if not al:
+            raise ApiError("that album has since been merged or removed", 404)
+        cached_rg = release_group_for(c, release_mbid)
+
+    # Network lookup outside any write transaction (releases.resolve throttles <=1 req/s and caches in mb_cache).
+    if cached_rg is False:
+        from common import connect as db_connect
+        net_conn = db_connect()
+        try:
+            rg = releases.resolve(net_conn, release_mbid)
+        except Exception as exc:
+            raise ApiError(f"MusicBrainz lookup failed: {exc}", 502)
+        finally:
+            net_conn.close()
+    else:
+        rg = cached_rg
+
+    with write_tx() as c:
+        al = c.execute("SELECT id, artist_id, title, mbid FROM albums WHERE id = ?", (album_id,)).fetchone()
+        if not al:
+            raise ApiError("that album has since been merged or removed", 404)
+        _, artist_id, album_title, album_mbid = al
+        open_ids = [r[0] for r in c.execute(
+            "SELECT id FROM import_events WHERE kind = 'unresolved_release' AND reviewed_at IS NULL "
+            "AND json_extract(detail_json, '$.release') = ?", (release_mbid,),
+        )]
+        if not open_ids:
+            raise ApiError("already reviewed", 409)
+
+        if not rg:
+            new_detail = json.dumps({**detail, "why": "not on MusicBrainz"})
+            c.execute(f"UPDATE import_events SET detail_json = ? WHERE id IN ({_in(open_ids)})", [new_detail, *open_ids])
+            return {"status": "not_found", "release": release_mbid, "albumId": album_id, "albumTitle": album_title}
+
+        other = credit_mismatch(c, artist_id, release_mbid)
+        if other:
+            c.execute(f"UPDATE import_events SET reviewed_at = datetime('now') WHERE id IN ({_in(open_ids)})", open_ids)
+            if not c.execute("SELECT 1 FROM import_events WHERE kind = 'suspect' AND json_extract(detail_json, '$.release') = ?",
+                             (release_mbid,)).fetchone():
+                c.execute(
+                    "INSERT INTO import_events (run_id, kind, entity_type, entity_id, detail_json) VALUES (?, 'suspect', 'artist', ?, ?)",
+                    (run_id, artist_id, json.dumps({
+                        "reason": "release-credited-elsewhere", "release": release_mbid,
+                        "title": detail.get("title") or album_title, "artistId": artist_id, "releaseGroup": other,
+                    })),
+                )
+            return {"status": "credit_mismatch", "release": release_mbid, "albumId": album_id, "albumTitle": album_title,
+                    "releaseGroup": other}
+
+        holder = c.execute("SELECT id, title FROM albums WHERE mbid = ? AND id != ?", (rg, album_id)).fetchone()
+        if holder:
+            c.execute(f"UPDATE import_events SET reviewed_at = datetime('now') WHERE id IN ({_in(open_ids)})", open_ids)
+            c.execute(
+                "INSERT INTO import_events (run_id, kind, entity_type, entity_id, detail_json) VALUES (?, 'mbid_clash', 'album', ?, ?)",
+                (run_id, album_id, json.dumps({"mbid": rg, "holderId": holder[0]})),
+            )
+            return {"status": "clash", "release": release_mbid, "releaseGroup": rg, "albumId": album_id, "albumTitle": album_title,
+                    "holderId": holder[0], "holderTitle": holder[1]}
+
+        if album_mbid and album_mbid != rg:
+            c.execute(f"UPDATE import_events SET reviewed_at = datetime('now') WHERE id IN ({_in(open_ids)})", open_ids)
+            c.execute(
+                "INSERT INTO import_events (run_id, kind, entity_type, entity_id, detail_json) VALUES (?, 'edition_linked', 'album', ?, ?)",
+                (run_id, album_id, json.dumps({"release": release_mbid, "releaseGroup": rg,
+                                               "title": detail.get("title") or album_title, "how": "title"})),
+            )
+            return {"status": "different_mbid", "release": release_mbid, "releaseGroup": rg,
+                    "albumId": album_id, "albumTitle": album_title, "albumMbid": album_mbid}
+
+        c.execute("INSERT OR IGNORE INTO album_releases (release_mbid, album_id, title, source) VALUES (?, ?, ?, ?)",
+                  (release_mbid, album_id, detail.get("title") or album_title, source))
+        undo = []
+        mbid_set = False
+        if not album_mbid:
+            edit = merge.edit_entity(c, "album", album_id, {"mbid": rg}, "inbox: resolved release on MusicBrainz")
+            if edit["editId"]:
+                undo.append({"kind": "edit", "id": edit["editId"]})
+                mbid_set = True
+        c.execute(f"UPDATE import_events SET reviewed_at = datetime('now') WHERE id IN ({_in(open_ids)})", open_ids)
+        undo.append({"kind": "inbox", "id": open_ids})
+    return {"status": "resolved", "release": release_mbid, "releaseGroup": rg, "albumId": album_id,
+            "albumTitle": album_title, "mbidSet": mbid_set, "undo": {"kind": "batch", "id": undo}}
+
+
 @route("POST", "/api/imports/merge", mutating=True)
 def merge_into(req):
     """Merge the item's artist/album/song into an existing one (a hint, or an mbid clash's holder),
@@ -477,12 +588,24 @@ def artist_id_evidence(req):
             raise ApiError("that artist has since been merged or removed", 404)
         mbid = d["mbid"]
         plays, seen = [], set()
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'staging_listenbrainz_rows'").fetchone():
+            for raw in c.execute("SELECT raw_json FROM staging_listenbrainz_rows WHERE instr(raw_json, ?) > 0 ORDER BY id DESC", (mbid,)):
+                r = json.loads(raw[0])
+                tm = r.get("track_metadata") or {}
+                ai = tm.get("additional_info") or {}
+                mm = tm.get("mbid_mapping") or {}
+                ambids = (ai.get("artist_mbids") or []) or (mm.get("artist_mbids") or [])
+                uts = r.get("listened_at")
+                if (ambids[0] if ambids else None) != mbid or not uts or ("lb", uts) in seen:
+                    continue
+                seen.add(("lb", uts))
+                plays.append({"uts": int(uts), "track": tm.get("track_name"), "album": tm.get("release_name") or None})
         for raw in c.execute("SELECT raw_json FROM staging_lastfm_rows WHERE instr(raw_json, ?) > 0 ORDER BY id DESC", (mbid,)):
             r = json.loads(raw[0])
             uts = (r.get("date") or {}).get("uts")
-            if (r.get("artist") or {}).get("mbid") != mbid or not uts or uts in seen:
+            if (r.get("artist") or {}).get("mbid") != mbid or not uts or ("lfm", uts) in seen:
                 continue
-            seen.add(uts)
+            seen.add(("lfm", uts))
             plays.append({"uts": int(uts), "track": r.get("name"), "album": (r.get("album") or {}).get("#text") or None})
         plays.sort(key=lambda p: -p["uts"])
         gigs, seen = [], set()

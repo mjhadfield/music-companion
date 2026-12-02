@@ -867,10 +867,11 @@ def _album_tracklists(limit: int, log, progress, cancelled) -> None:
 
 
 def _song_lengths(limit: int, log, progress, cancelled) -> None:
-    """Each song's length (etl/song_lengths.py): from tracklists for every song (free), then Last.fm for up to
-    `limit` more, most played first (~2 a second). Lengths are information only -- nothing is merged or renamed."""
+    """Each song's length (etl/song_lengths.py): from tracklists for every song (free), then ListenBrainz
+    recording metadata for up to `limit` more (batched 50/request), most played first. Lengths are information
+    only -- nothing is merged or renamed."""
     import song_lengths
-    log(f"Lengths from tracklists for every song, then Last.fm for up to {limit}, most played first.")
+    log(f"Lengths from tracklists for every song, then ListenBrainz for up to {limit}, most played first.")
     song_lengths.run(limit, log, progress, cancelled)
     log("Publish for the site to use them.")
 

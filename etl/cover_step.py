@@ -42,10 +42,10 @@ def played_albums(conn, since_scrobble: int) -> list[dict]:
 
 
 def import_run(conn, after_run: int | None) -> int:
-    """The Last.fm run this step belongs to (its new_cover items sit with that run's other finds),
-    or a run of its own when run by hand."""
+    """The scrobble import run this step belongs to (its new_cover items sit with that run's other
+    finds), or a run of its own when run by hand."""
     if after_run is not None:
-        row = conn.execute("SELECT id FROM import_runs WHERE source = 'lastfm' AND id > ? ORDER BY id DESC LIMIT 1", (after_run,)).fetchone()
+        row = conn.execute("SELECT id FROM import_runs WHERE source IN ('listenbrainz', 'lastfm') AND id > ? ORDER BY id DESC LIMIT 1", (after_run,)).fetchone()
         if row:
             return row[0]
     run_id = conn.execute("INSERT INTO import_runs (source, finished_at) VALUES ('covers', datetime('now'))").lastrowid

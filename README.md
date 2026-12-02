@@ -13,12 +13,12 @@ Music has been a big part of my life for as long as I can remember, and I've alw
 It pulls from three places:
 
 - **Physical** - my vinyl collection, from Discogs
-- **Digital** - around 100k scrobbles from Last.fm (only back to 2018, everything before that is lost to time)
+- **Digital** - over 107k scrobbles from ListenBrainz (and historical Last.fm data back to 2018; everything before that is lost to time)
 - **Live** - every gig I've been to, with setlists from Setlist.fm
 
 ![An artist page: plays, top songs, records owned, times seen live and a bio](docs/screenshots/site-artist.png)
 
-The hard part is that the data is a mess. "Remastered" vs "Deluxe Edition" vs "40th Anniversary Edition", live versions, singles that pretend to be albums, bands spelt three different ways... MusicBrainz IDs tie everything back together, so the same song from Discogs, Last.fm and Setlist.fm ends up as one row.
+The hard part is that the data is a mess. "Remastered" vs "Deluxe Edition" vs "40th Anniversary Edition", live versions, singles that pretend to be albums, bands spelt three different ways... MusicBrainz IDs tie everything back together, so the same song from Discogs, ListenBrainz, Last.fm and Setlist.fm ends up as one row.
 
 ## How it works
 
@@ -85,4 +85,4 @@ There's a full write-up with screenshots on [my website](https://www.mikehadfiel
 
 ## Credits
 
-Data from [MusicBrainz](https://musicbrainz.org/), [Last.fm](https://www.last.fm/), [Setlist.fm](https://www.setlist.fm/), [Discogs](https://www.discogs.com/) and the [Cover Art Archive](https://coverartarchive.org/). Not affiliated with or endorsed by any of them.
+Data from [MusicBrainz](https://musicbrainz.org/), [ListenBrainz](https://listenbrainz.org/), [Last.fm](https://www.last.fm/) (historical), [Setlist.fm](https://www.setlist.fm/), [Discogs](https://www.discogs.com/) and the [Cover Art Archive](https://coverartarchive.org/). Not affiliated with or endorsed by any of them.

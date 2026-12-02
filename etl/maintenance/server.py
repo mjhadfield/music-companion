@@ -108,7 +108,7 @@ def _busy_reason(kinds=("refresh", "refresh-auto", "build", "sweep")) -> str | N
         for job in jobs.values():
             kind = job["kind"].split(":")[0]
             if not job["done"] and kind in kinds:
-                return {"refresh": "a manual refresh is running", "refresh-auto": "an automatic Last.fm update is running",
+                return {"refresh": "a manual refresh is running", "refresh-auto": "an automatic ListenBrainz update is running",
                         "build": "a publish is running", "sweep": "a MusicBrainz sweep is running"}[kind]
         if "refresh" in kinds and _pending_refresh():
             return "a manual refresh is waiting for Accept / Reject on the Maintenance home page"
@@ -218,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
             import discogs_api
             return self._send_json({"files": sorted(p.name for p in imports_dir.glob("*.csv")) if imports_dir.exists() else [],
                                     "discogsApi": bool(discogs_api.token())})  # a token: the collection can be read live
-        if path == "/api/scheduled/lastfm":
+        if path in ("/api/scheduled/listenbrainz", "/api/scheduled/lastfm"):
             return self._scheduled_result(query.get("jobId", ""))
         if path == "/api/refresh/pending":
             # lets the page bring Accept / Reject back after a reload or from another device
@@ -247,8 +247,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"error": "body must be JSON"}, 400)
         if path == "/run":
             return self._handle_run(body)
-        if path == "/api/scheduled/lastfm":
-            return self._handle_scheduled_lastfm()
+        if path == "/api/scheduled/listenbrainz":
+            return self._handle_scheduled_listenbrainz()
         if path == "/build":
             return self._handle_build()
         if path.startswith("/decision/"):
@@ -256,8 +256,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._dispatch("POST", path, {}, body):
             self.send_error(404)
 
-    def _handle_scheduled_lastfm(self):
-        """The scheduled incremental Last.fm pull (Citadel's "Last.fm scrobbles" job). Same import as
+    def _handle_scheduled_listenbrainz(self):
+        """The scheduled incremental ListenBrainz pull (Citadel's "ListenBrainz scrobbles" job). Same import as
         the manual Refresh, but accepted as it lands -- what's new goes to the import Inbox for review,
         and a session snapshot is taken first. Skipped (not failed) while anything else is running or a
         manual refresh is waiting for Accept / Reject."""
@@ -274,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
         with jobs_lock:
             jobs[job_id] = {"lines": [], "done": False, "returncode": None, "kind": "refresh-auto", "backup": None,
                             "decision": "accepted", "runBefore": run_before}
-        threading.Thread(target=run_job, args=(job_id, ["etl/refresh.py", "--lastfm"]), daemon=True).start()
+        threading.Thread(target=run_job, args=(job_id, ["etl/refresh.py", "--listenbrainz"]), daemon=True).start()
         self._send_json({"jobId": job_id, "snapshot": snapshot})
 
     def _scheduled_result(self, job_id: str):
@@ -287,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
         if done:
             conn = db_connect()
             try:
-                row = conn.execute("SELECT summary_json FROM import_runs WHERE source = 'lastfm' AND id > ? ORDER BY id DESC LIMIT 1",
+                row = conn.execute("SELECT summary_json FROM import_runs WHERE source IN ('listenbrainz', 'lastfm') AND id > ? ORDER BY id DESC LIMIT 1",
                                    (run_before,)).fetchone()
                 out["summary"] = json.loads(row[0]) if row and row[0] else None
                 out["inboxPending"] = conn.execute("SELECT count(*) FROM import_events WHERE reviewed_at IS NULL").fetchone()[0]
@@ -309,6 +309,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"error": "The last refresh is still waiting for Accept / Reject -- decide that one first."},
                                    status=409)
         args = []
+        if body.get("listenbrainz"):
+            args.append("--listenbrainz")
         if body.get("lastfm"):
             args.append("--lastfm")
         if body.get("setlistfm"):

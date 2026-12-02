@@ -55,7 +55,7 @@
 
     <div class="card">
       <div class="source-row">
-        <label><input type="checkbox" id="chk-lastfm" /> Last.fm scrobbles <span class="badge accent">incremental</span></label>
+        <label><input type="checkbox" id="chk-listenbrainz" /> ListenBrainz scrobbles <span class="badge accent">incremental</span></label>
       </div>
       <div class="source-row">
         <label><input type="checkbox" id="chk-setlistfm" /> Setlist.fm shows <span class="badge bad">full re-pull</span></label>
@@ -198,7 +198,7 @@ loadOverview();
 document.addEventListener("mc:changed", loadOverview);
 
 // -- Updates (unchanged behaviour) -----------------------------------------------------------
-const chkLastfm = document.getElementById("chk-lastfm");
+const chkListenbrainz = document.getElementById("chk-listenbrainz");
 const chkSetlistfm = document.getElementById("chk-setlistfm");
 const chkDiscogs = document.getElementById("chk-discogs");
 const discogsFile = document.getElementById("discogs-file");
@@ -261,7 +261,7 @@ function resetLogPanel(statusText) {
 runBtn.addEventListener("click", async () => {
   errorBox.style.display = "none";
   const viaApi = chkDiscogs.checked && discogsFile.value === "__api__";
-  const body = { lastfm: chkLastfm.checked, setlistfm: chkSetlistfm.checked, discogsApi: viaApi, discogsFile: chkDiscogs.checked && !viaApi ? discogsFile.value : null };
+  const body = { listenbrainz: chkListenbrainz.checked, setlistfm: chkSetlistfm.checked, discogsApi: viaApi, discogsFile: chkDiscogs.checked && !viaApi ? discogsFile.value : null };
   runBtn.disabled = true;
   const { ok, data } = await api("/run", body);
   if (!ok) {
@@ -275,7 +275,7 @@ runBtn.addEventListener("click", async () => {
 });
 
 // A refresh finished while this page wasn't open (reload, another device): bring back its log and
-// the Accept / Reject choice -- until it's decided, scheduled Last.fm imports wait for it.
+// the Accept / Reject choice -- until it's decided, scheduled ListenBrainz imports wait for it.
 (async () => {
   const { ok, data } = await api("/api/refresh/pending");
   if (!ok || !data.jobId) return;

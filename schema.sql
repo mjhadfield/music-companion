@@ -439,6 +439,12 @@ CREATE TABLE IF NOT EXISTS staging_lastfm_rows (
     raw_json    TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS staging_listenbrainz_rows (
+    id          INTEGER PRIMARY KEY,
+    imported_at TEXT NOT NULL DEFAULT (datetime('now')),
+    raw_json    TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS staging_setlistfm_rows (
     id          INTEGER PRIMARY KEY,
     imported_at TEXT NOT NULL DEFAULT (datetime('now')),

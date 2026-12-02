@@ -1,12 +1,12 @@
 """The artist page's About, fetched here once and stored (public table artist_about) instead of
 looked up live in every visitor's browser.
 
-Where the text comes from, in order:
-  1. Wikipedia -- the page MusicBrainz points at. MusicBrainz now links artists to *Wikidata*
-     (rarely Wikipedia directly), so: MusicBrainz url-rels -> Wikidata sitelink -> English
-     Wikipedia -> the article's lead section, as plain text (Mike trims it in the Workbench).
-  2. Last.fm's bio (artist.getInfo), when there's no Wikipedia page -- smaller bands. A shared-name
-     bio ("There are multiple artists with this name...") is skipped: it isn't about this artist.
+Where the text comes from:
+  Wikipedia -- the page MusicBrainz points at. MusicBrainz now links artists to *Wikidata*
+  (rarely Wikipedia directly), so: MusicBrainz url-rels -> Wikidata sitelink -> English
+  Wikipedia -> the article's lead section, as plain text (Mike trims it in the Workbench).
+  (Existing historical Last.fm bios already stored in artist_about are kept untouched, but
+  Last.fm is no longer queried since its API moved behind Pro on 2026-12-01.)
 The old site's guess -- a Wikipedia search for "<name> band", top hit taken -- is only ever
 offered here as candidates to confirm (search()), never applied by itself.
 
@@ -142,12 +142,6 @@ def fetch(artist_mbid: str | None, name: str, wiki_url: str | None = None) -> di
             out.update({"text": page["text"], "source": "wikipedia" if page["text"] else None, "wiki_url": page["url"],
                         "wiki_title": page["title"], "thumbnail_url": page["thumbnail"]})
             links = {"Wikipedia": page["url"], **links}
-    if not out["text"]:
-        bio = lastfm_bio(artist_mbid, name)
-        if bio and bio.get("text"):
-            out.update({"text": bio["text"], "source": "lastfm"})
-            if bio.get("url"):
-                links.setdefault("Last.fm", bio["url"])
     links.pop("Wikidata", None)  # only ever a way to the Wikipedia page
     out["links_json"] = json.dumps(links) if links else None
     return out
@@ -274,7 +268,7 @@ def sweep(limit: int, log, progress, cancelled, refresh: bool = False) -> None:
                 conn.rollback()
                 log(f"  ! {name}: {exc}")
         progress(len(targets), len(targets))
-        log(f"Done — Wikipedia {tally.get('wikipedia', 0)}, Last.fm {tally.get('lastfm', 0)}, nothing {tally.get('none', 0)}. "
+        log(f"Done — Wikipedia {tally.get('wikipedia', 0)}, nothing {tally.get('none', 0)}. "
             "Edit any of them in the Workbench; Publish for the site to use them.")
     finally:
         conn.close()

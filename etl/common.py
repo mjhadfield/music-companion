@@ -171,6 +171,28 @@ def release_group_for(conn: sqlite3.Connection, release_mbid: str):
     return json.loads(row[0]) if row else False
 
 
+def _override_sources(source: str) -> tuple[str, ...]:
+    """Scrobble sources share manual alias_overrides in both directions: ListenBrainz checks its
+    own first then falls back to historical Last.fm overrides (and vice versa if Last.fm is ever
+    used again), without mutating rows that merge_log undo references."""
+    if source == "listenbrainz":
+        return ("listenbrainz", "lastfm")
+    if source == "lastfm":
+        return ("lastfm", "listenbrainz")
+    return (source,)
+
+
+def _find_override(conn: sqlite3.Connection, source: str, source_key: str, canonical_type: str) -> int | None:
+    for src in _override_sources(source):
+        row = conn.execute(
+            "SELECT canonical_id FROM alias_overrides WHERE source = ? AND source_key = ? AND canonical_type = ?",
+            (src, source_key, canonical_type),
+        ).fetchone()
+        if row:
+            return row[0]
+    return None
+
+
 def get_or_create_artist(
     conn: sqlite3.Connection,
     cache: dict,
@@ -181,19 +203,15 @@ def get_or_create_artist(
     # A manual merge decision beats everything else -- check alias_overrides
     # before either mbid or name matching, exactly as schema.sql's docstring
     # always promised. `source` identifies which importer is asking
-    # ('lastfm' | 'setlistfm' | 'discogs'); callers that don't pass one
+    # ('listenbrainz' | 'lastfm' | 'setlistfm' | 'discogs'); callers that don't pass one
     # (or a name with no override on file) fall straight through to the
     # matching below, unchanged.
     if source:
         override_key = ("override", source, name.strip().lower())
         if override_key in cache:
             return cache[override_key]
-        row = conn.execute(
-            "SELECT canonical_id FROM alias_overrides WHERE source = ? AND source_key = ? AND canonical_type = 'artist'",
-            (source, name.strip().lower()),
-        ).fetchone()
-        if row:
-            artist_id = row[0]
+        artist_id = _find_override(conn, source, name.strip().lower(), "artist")
+        if artist_id is not None:
             cache[override_key] = artist_id
             if mbid:
                 _set_mbid_if_free(conn, "artists", artist_id, mbid)
@@ -305,12 +323,8 @@ def get_or_create_album(
         override_key = ("override", source, source_key)
         if override_key in cache:
             return learn(cache[override_key], None)
-        row = conn.execute(
-            "SELECT canonical_id FROM alias_overrides WHERE source = ? AND source_key = ? AND canonical_type = 'album'",
-            (source, source_key),
-        ).fetchone()
-        if row:
-            album_id = row[0]
+        album_id = _find_override(conn, source, source_key, "album")
+        if album_id is not None:
             cache[override_key] = album_id
             if mbid:
                 _set_mbid_if_free(conn, "albums", album_id, mbid)
@@ -421,6 +435,7 @@ def get_or_create_song(
     source: str | None = None,
     lastfm_id: str | None = None,
     release_mbid: str | None = None,
+    prefer_title: bool = False,
 ) -> int:
     """`mbid` is a verified RECORDING id (the song). `lastfm_id` is Last.fm's raw per-track id,
     which may be a recording or a *track* id: it's sorted using the tracklist of `release_mbid`
@@ -429,7 +444,12 @@ def get_or_create_song(
     that can't be sorted yet is never stored on the song -- the scrobble keeps it
     (scrobble_tracks) for Songs > Recording ids.
 
-    `source` ('lastfm' | 'setlistfm') mirrors get_or_create_album's override check: a manual
+    When `prefer_title` is True (heuristic recording mappings like ListenBrainz's mbid_mapping),
+    exact (artist, title) is checked before matching by `mbid` so a canonical recording mapper
+    never merges two differently-titled tracks into one row; `mbid` still backfills NULLs and
+    identifies new songs.
+
+    `source` ('listenbrainz' | 'lastfm' | 'setlistfm') mirrors get_or_create_album's override check: a manual
     song merge (or rename) writes an alias_overrides row keyed on (source, "<artist id>:<raw
     title, lowercased>"), so the same raw title resolves straight to the surviving song instead
     of recreating the duplicate -- essential for setlist.fm, whose refresh re-links every setlist
@@ -462,12 +482,8 @@ def get_or_create_song(
         override_key = ("override", source, source_key)
         if override_key in cache:
             return learn(cache[override_key])
-        row = conn.execute(
-            "SELECT canonical_id FROM alias_overrides WHERE source = ? AND source_key = ? AND canonical_type = 'song'",
-            (source, source_key),
-        ).fetchone()
-        if row and conn.execute("SELECT 1 FROM songs WHERE id = ?", (row[0],)).fetchone():
-            song_id = row[0]
+        song_id = _find_override(conn, source, source_key, "song")
+        if song_id is not None and conn.execute("SELECT 1 FROM songs WHERE id = ?", (song_id,)).fetchone():
             cache[override_key] = song_id
             if mbid:
                 _set_mbid_if_free(conn, "songs", song_id, mbid)
@@ -475,16 +491,29 @@ def get_or_create_song(
                 conn.execute("UPDATE songs SET album_id = ? WHERE id = ? AND album_id IS NULL", (album_id, song_id))
             return learn(song_id)
 
+    key = (artist_id, title.lower())
+    if prefer_title:
+        hit = cache.get(key)
+        if hit is None:
+            row = conn.execute("SELECT id FROM songs WHERE artist_id = ? AND lower(title) = ?", (artist_id, title.lower())).fetchone()
+            hit = row[0] if row else None
+        if hit is not None:
+            cache[key] = hit
+            if mbid:
+                _set_mbid_if_free(conn, "songs", hit, mbid)
+            if album_id:
+                conn.execute("UPDATE songs SET album_id = ? WHERE id = ? AND album_id IS NULL", (album_id, hit))
+            return learn(hit)
+
     if mbid:
         mbid_key = ("mbid", mbid)
         if mbid_key in cache:
             return learn(cache[mbid_key])
         row = conn.execute("SELECT id FROM songs WHERE mbid = ?", (mbid,)).fetchone()
         if row:
-            cache[mbid_key] = cache[(artist_id, title.lower())] = row[0]
+            cache[mbid_key] = cache[key] = row[0]
             return learn(row[0])
 
-    key = (artist_id, title.lower())
     if key in cache:
         song_id = cache[key]
     else:

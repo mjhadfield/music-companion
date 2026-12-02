@@ -542,7 +542,7 @@ def add_mb_alias(req):
         if taken:
             raise ApiError(f"That MusicBrainz artist already counts as “{taken[0]}”.", 409)
         overrides = []
-        for source in ("lastfm", "setlistfm", "discogs"):
+        for source in ("listenbrainz", "setlistfm", "discogs"):
             key = name.strip().lower()
             if c.execute("SELECT 1 FROM alias_overrides WHERE source = ? AND source_key = ? AND canonical_type = 'artist'", (source, key)).fetchone():
                 continue

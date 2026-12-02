@@ -91,10 +91,10 @@ function mountTracklists(root) {
     <div class="card tl-fetch">
       <div class="toolbar"><span><b>Song lengths</b> <span class="meta" data-role="len-status"></span></span>
         <span class="spacer" style="flex:1"></span>
-        <label>Next <input type="number" data-role="len-limit" value="2000" min="0" max="20000" style="width:90px" /> from Last.fm</label>
+        <label>Next <input type="number" data-role="len-limit" value="2000" min="0" max="20000" style="width:90px" /> from ListenBrainz</label>
         <button class="primary" data-role="len-start">Fetch lengths</button></div>
       <div data-role="len-sweep"></div>
-      <p class="meta" style="margin:8px 0 0">From the tracklists you already have (MusicBrainz and your pressings) for every song, then Last.fm for the rest, most played first (~2 a second). Tracklist lines with no length (many pressings have none — and tracks you've never played) are looked up too. Lets the site show listening time and running times, and mark tracks of 30 seconds or less, which Last.fm never counts, as “too short to scrobble”. Last.fm's lengths can be a few seconds (occasionally a minute) off. Lengths are information only: nothing is merged or renamed.</p>
+      <p class="meta" style="margin:8px 0 0">From the tracklists you already have (MusicBrainz and your pressings) for every song, then ListenBrainz recording metadata for the rest (batched 50 per request). New ListenBrainz plays also bring their duration directly. Lets the site show listening time and running times, and mark tracks of 30 seconds or less as “too short to scrobble”. Lengths are information only: nothing is merged or renamed.</p>
     </div>
     <div class="card flush disco-shell">
       <div class="disco-top"><input type="search" class="search-box" data-role="filter" placeholder="Filter albums…" />

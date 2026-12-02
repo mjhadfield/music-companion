@@ -101,7 +101,7 @@ const REASON = {
   "artist-mbid-differs": "Same name, different MusicBrainz artist. Those plays or gigs were filed under your artist anyway — nothing has moved. Decide which id is right:",
   "release-credited-elsewhere": "MusicBrainz credits this edition to a different artist, so it wasn't used to identify the album.",
   "placeholder-artist": "A placeholder artist name — the scrobbling app didn't know who this was.",
-  "implausible-date": "Dated before Last.fm existed or in the future (a device clock problem) — this scrobble was not imported.",
+  "implausible-date": "Dated before 2002 or in the future (a device clock problem) — this scrobble was not imported.",
 };
 
 const artistLink = (a) => a ? `<a href="/albums.html#discography/${a.artistId}">${esc(a.name)}</a>${a.mbid ? " " + mbLink("artist", a.mbid) : ""}` : "";
@@ -127,8 +127,8 @@ const creditFix = (it) => it.kind === "suspect" && it.detail.reason === "release
   && (it.detail.releaseGroup?.artistMbids || []).length === 1 ? it.detail.releaseGroup.artistMbids[0] : null;
 const hintId = (type, h) => h[{ artist: "artistId", album: "albumId", song: "songId" }[type]];
 
-const SRC_NAME = { lastfm: "Last.fm", setlistfm: "setlist.fm", discogs: "Discogs" };
-const srcNames = (it) => [...new Set((it.sources || [it.source]).map((s) => SRC_NAME[s] || "Last.fm"))].join(" and ");
+const SRC_NAME = { listenbrainz: "ListenBrainz", lastfm: "Last.fm", setlistfm: "setlist.fm", discogs: "Discogs" };
+const srcNames = (it) => [...new Set((it.sources || [it.source]).map((s) => SRC_NAME[s] || "ListenBrainz"))].join(" and ");
 const isIdCheck = (it) => it.kind === "suspect" && it.detail.reason === "artist-mbid-differs" && it.entity;
 // Both MusicBrainz artists as MusicBrainz describes them -- the disambiguation usually settles it.
 function idSides(it, yours, theirs) {
@@ -139,7 +139,7 @@ function idSides(it, yours, theirs) {
 const whenText = (uts) => new Date(uts * 1000).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
 function evidenceHtml(it, ev) {
   const name = esc(ev.artistName);
-  const plays = ev.playCount ? `<h4>Last.fm plays that carried their id — ${fmtNum(ev.playCount)} (you have ${fmtNum(ev.yourPlays)} ${name} plays in all)</h4>
+  const plays = ev.playCount ? `<h4>Plays that carried their id — ${fmtNum(ev.playCount)} (you have ${fmtNum(ev.yourPlays)} ${name} plays in all)</h4>
     <div class="ev-scroll"><table class="data compact"><thead><tr><th>Played</th><th>Track</th><th>Album</th></tr></thead><tbody>
     ${ev.plays.map((p) => `<tr><td class="when">${whenText(p.uts)}</td><td>${esc(p.track || "")}</td><td>${p.album ? `<i>${esc(p.album)}</i>` : ""}</td></tr>`).join("")}
     </tbody></table></div>${ev.playCount > ev.plays.length ? `<div class="meta">showing the newest ${fmtNum(ev.plays.length)}</div>` : ""}` : "";
@@ -153,7 +153,7 @@ function evidenceHtml(it, ev) {
 }
 
 function body(it) {
-  const d = it.detail, e = it.entity, src = { setlistfm: "setlist.fm", discogs: "Discogs" }[it.source] || "Last.fm";
+  const d = it.detail, e = it.entity, src = SRC_NAME[it.source] || "ListenBrainz";
   const gone = `<span class="meta">(since merged or removed)</span>`;
   switch (it.kind) {
     case "new_artist":
@@ -182,7 +182,7 @@ function body(it) {
     case "unresolved_release":
       return { title: `“${esc(d.title)}” ${releaseLink(d.release)} → ${e ? albumLine(e) : gone}`,
                sub: d.why === "not looked up yet"
-                 ? "Not looked up on MusicBrainz yet (this run's lookup limit was reached) — filed by title. The next import looks it up and settles this item automatically."
+                 ? "Not looked up on MusicBrainz yet — filed by title. Use “Look up now” to check it."
                  : "MusicBrainz doesn't know this edition id, so it was filed by title." };
     case "mbid_clash": {
       const type = it.entityType, h = it.holder;
@@ -268,7 +268,8 @@ function itemHtml(it, i) {
         </div>
         <div class="actions">
           ${it.reviewedAt ? `<span class="meta">reviewed ${fmtDate(it.reviewedAt)}</span>` : `
-            ${creditFix(it) ? `<button class="small" data-role="credit-fix" title="Last.fm's artist MBID was wrong: give ${esc(it.artist.name)} the MBID MusicBrainz credits this edition to (undoable)">Use as ${esc(it.artist.name)}’s MBID</button>` : ""}
+            ${it.kind === "unresolved_release" && it.detail.why === "not looked up yet" && it.entity ? `<button class="small" data-role="resolve-release" title="Look up this edition on MusicBrainz now (1 request/s, cached)">Look up now</button>` : ""}
+            ${creditFix(it) ? `<button class="small" data-role="credit-fix" title="The import's artist MBID was wrong: give ${esc(it.artist.name)} the MBID MusicBrainz credits this edition to (undoable)">Use as ${esc(it.artist.name)}’s MBID</button>` : ""}
             ${it.kind === "holding_changed" ? keyBtn("u", "Apply update", "good", 'data-role="apply"') : ""}
             ${isIdCheck(it) ? "" : keyBtn("a", it.kind === "holding_changed" ? "Keep mine" : it.kind.startsWith("new_") ? "Looks right" : it.kind === "holding_missing" ? "Noted" : "Leave as it is", it.kind === "holding_changed" ? "" : "good", 'data-role="accept"')}
             ${keyBtn("s", isIdCheck(it) ? "Decide later" : "Skip", "", 'data-role="skip"')}`}
@@ -294,10 +295,12 @@ function renderList(tab) {
   const st = state[tab];
   const root = document.querySelector(`[data-list="${tab}"]`);
   const pending = st.items.filter((it) => !it.reviewedAt).length;
+  const pendingLookups = st.reviewed ? [] : st.items.filter((it) => !it.reviewedAt && it.kind === "unresolved_release" && it.detail.why === "not looked up yet" && it.entity);
   root.innerHTML = `
     <div class="inbox-tools">
       ${st.reviewed ? "" : `<label class="meta"><input type="checkbox" data-role="all" /> <span data-role="ticked"></span></label>
       <button class="small good" data-role="bulk" title="New items are marked reviewed; a ticked “Changed on Discogs” item gets Discogs’ values applied (use “Keep mine” on the item to keep yours)">Accept ticked</button>`}
+      ${pendingLookups.length ? `<button class="small" data-role="resolve-all" title="Look up each uncached edition on MusicBrainz one at a time (~1 a second)">Look up ${pendingLookups.length} pending</button>` : ""}
       <span class="spacer"></span>
       ${st.storage ? `<span class="meta" title="Albums played fewer than ${st.storage.fullSizePlays} times get the ${st.storage.small}px cover; they're swapped for the ${st.storage.full}px one when they reach ${st.storage.fullSizePlays} plays">Covers on disk: ${fmtNum(st.storage.files)} · ${fmtKB(st.storage.bytes)}${st.storage.pendingFiles ? ` · waiting ${fmtNum(st.storage.pendingFiles)} · ${fmtKB(st.storage.pendingBytes)}` : ""}</span>` : ""}
       <span class="meta">${st.reviewed ? `${fmtNum(st.total)} reviewed` : `${fmtNum(st.total)} to review`}${st.total > st.items.length ? ` · showing the newest ${fmtNum(st.items.length)}` : ""}</span>
@@ -307,6 +310,30 @@ function renderList(tab) {
       : `<div class="empty">${st.reviewed ? "Nothing reviewed here yet." : "Nothing to review — every import so far has been checked."}</div>`}</div>`;
   root.querySelector("[data-role='show-reviewed']").addEventListener("change", (e) => { st.reviewed = e.target.checked; load(tab); });
   if (!st.reviewed) wireBulk(tab, root);
+  root.querySelector("[data-role='resolve-all']")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const tally = { resolved: 0, not_found: 0, clash: 0, credit_mismatch: 0, different_mbid: 0 };
+    for (let i = 0; i < pendingLookups.length; i++) {
+      btn.textContent = `Looking up ${i + 1} of ${pendingLookups.length}…`;
+      const { ok, data } = await api("/api/imports/resolve-release", { eventId: pendingLookups[i].id });
+      if (!ok) {
+        toast(`Stopped at ${i + 1}/${pendingLookups.length}: ${esc(data.message)}`, { error: true, timeout: 10000 });
+        break;
+      }
+      if (data.status in tally) tally[data.status]++;
+    }
+    const bits = [
+      tally.resolved && `${tally.resolved} resolved`,
+      tally.clash && `${tally.clash} matched another album`,
+      tally.credit_mismatch && `${tally.credit_mismatch} credited elsewhere`,
+      tally.different_mbid && `${tally.different_mbid} different MBID`,
+      tally.not_found && `${tally.not_found} not on MusicBrainz`,
+    ].filter(Boolean);
+    if (bits.length) toast(`MusicBrainz lookup: ${bits.join(" · ")}`, { timeout: 8000 });
+    notifyChanged();
+    load(tab);
+  });
   root.querySelectorAll(".review-item").forEach((el) => wireItem(tab, el));
   st.keys?.reset();
   fillIdSides(tab);
@@ -379,6 +406,22 @@ function wireItem(tab, el) {
     toast(`Updated ${esc(it.detail.artist)} — ${esc(it.detail.title)}: ${data.applied.map((f) => HOLDING_FIELD[f] || f).join(", ")}`, { undo: data.undo });
     notifyChanged();
     done();
+  });
+  el.querySelector("[data-role='resolve-release']")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Looking up…";
+    const { ok, data } = await api("/api/imports/resolve-release", { eventId: it.id });
+    if (!ok) { toast(esc(data.message), { error: true, timeout: 9000 }); btn.disabled = false; btn.textContent = "Look up now"; return; }
+    const msg = data.status === "resolved"
+      ? `Resolved <b>${esc(data.albumTitle)}</b>${data.mbidSet ? ` → ${mbLink("release-group", data.releaseGroup)}` : " (edition linked)"}`
+      : data.status === "not_found" ? `MusicBrainz doesn't have an entry for that edition of <b>${esc(data.albumTitle)}</b>`
+      : data.status === "clash" ? `That edition belongs to <b>${esc(data.holderTitle)}</b> — flagged below to merge`
+      : data.status === "credit_mismatch" ? `MusicBrainz credits that edition to another artist — flagged in Artists`
+      : `Edition points to a different release group than <b>${esc(data.albumTitle)}</b> — flagged for review`;
+    toast(msg, { undo: data.undo, timeout: 8000 });
+    notifyChanged();
+    load(tab);
   });
   el.querySelector("[data-role='alias']")?.addEventListener("click", async (e) => {
     e.target.disabled = true;
@@ -460,7 +503,7 @@ async function loadRuns() {
   if (!ok) return;
   setCounts(data.pending);
   const root = document.getElementById("runs");
-  const SRC = { lastfm: "Last.fm", setlistfm: "setlist.fm", discogs: "Discogs", covers: "Covers" };
+  const SRC = { listenbrainz: "ListenBrainz", lastfm: "Last.fm", setlistfm: "setlist.fm", discogs: "Discogs", "discogs-api": "Discogs", covers: "Covers" };
   root.innerHTML = data.runs.length ? `<table class="runs"><thead><tr><th>Source</th><th>Started</th><th>Imported</th><th>Skipped</th><th>Editions looked up</th><th>Recorded</th><th>To review</th></tr></thead><tbody>
     ${data.runs.map((r) => {
       const s = r.summary || {};
@@ -470,7 +513,7 @@ async function loadRuns() {
         <td class="ev">${Object.entries(s.events || {}).map(([k, n]) => `${fmtNum(n)} ${esc(k.replace(/_/g, " "))}`).join(", ") || "—"}</td>
         <td class="num">${r.pending ? `<b style="color:var(--warn)">${fmtNum(r.pending)}</b>` : "0"}</td></tr>`;
     }).join("")}</tbody></table>`
-    : `<div class="empty">No imports recorded yet — runs appear here from the next Last.fm or setlist.fm pull.</div>`;
+    : `<div class="empty">No imports recorded yet — runs appear here from the next ListenBrainz or setlist.fm pull.</div>`;
 }
 
 const tabs = mountTabs(document.getElementById("tabs"), {

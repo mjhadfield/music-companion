@@ -13,11 +13,11 @@ setlist it touches (even unchanged ones get a new internal id), so
 "id > previous max" would wrongly count the whole batch as new.
 
 Usage:
-    python etl/refresh.py --lastfm
+    python etl/refresh.py --listenbrainz
     python etl/refresh.py --setlistfm
     python etl/refresh.py --discogs imports/new-export.csv
     python etl/refresh.py --discogs-api        # your collection straight from Discogs (DISCOGS_TOKEN)
-    python etl/refresh.py --lastfm --setlistfm --discogs imports/new-export.csv
+    python etl/refresh.py --listenbrainz --setlistfm --discogs imports/new-export.csv
 """
 import argparse
 import difflib
@@ -200,14 +200,15 @@ def report(conn, before: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--lastfm", action="store_true", help="incremental Last.fm scrobble pull")
+    parser.add_argument("--listenbrainz", action="store_true", help="incremental ListenBrainz scrobble pull")
+    parser.add_argument("--lastfm", action="store_true", help="(inactive) incremental Last.fm scrobble pull")
     parser.add_argument("--setlistfm", action="store_true", help="full Setlist.fm re-pull")
     parser.add_argument("--discogs", metavar="CSV_PATH", help="import a fresh Discogs collection export")
     parser.add_argument("--discogs-api", action="store_true", help="sync your collection straight from Discogs (needs DISCOGS_TOKEN)")
     args = parser.parse_args()
 
-    if not (args.lastfm or args.setlistfm or args.discogs or args.discogs_api):
-        parser.error("nothing to do -- pass at least one of --lastfm, --setlistfm, --discogs PATH, --discogs-api")
+    if not (args.listenbrainz or args.lastfm or args.setlistfm or args.discogs or args.discogs_api):
+        parser.error("nothing to do -- pass at least one of --listenbrainz, --setlistfm, --discogs PATH, --discogs-api")
     if args.discogs and args.discogs_api:
         parser.error("--discogs and --discogs-api are two ways to the same thing -- pick one")
 
@@ -219,11 +220,16 @@ def main() -> None:
         run_step("Discogs import", ["etl/discogs_import.py", args.discogs])
     if args.discogs_api:
         run_step("Discogs sync", ["etl/discogs_import.py", "--api"])
-    if args.lastfm:
-        run_step("Last.fm pull (incremental)", ["etl/lastfm_pull.py"])
-        run_step("Song lengths (new songs)", ["etl/song_lengths.py", "--lastfm", "300"])   # lengths for anything new, from tracklists then Last.fm
+    if args.listenbrainz:
+        run_step("ListenBrainz pull (incremental)", ["etl/listenbrainz_pull.py"])
+        run_step("Song lengths (new songs)", ["etl/song_lengths.py", "--limit", "300"])
         run_step("Covers (albums just played)", ["etl/cover_step.py", "--since-scrobble", str(before["max_scrobble_id"]),
                                                  "--after-run", str(before["max_run_id"])])   # into Inbox › Covers for review
+    if args.lastfm:
+        run_step("Last.fm pull (incremental)", ["etl/lastfm_pull.py"])
+        run_step("Song lengths (new songs)", ["etl/song_lengths.py", "--limit", "300"])
+        run_step("Covers (albums just played)", ["etl/cover_step.py", "--since-scrobble", str(before["max_scrobble_id"]),
+                                                 "--after-run", str(before["max_run_id"])])
     if args.setlistfm:
         run_step("Setlist.fm pull (full refresh)", ["etl/setlistfm_pull.py"])
 

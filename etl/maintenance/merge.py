@@ -306,9 +306,9 @@ def _repoint_aliases(conn, journal: dict, rows_moved: dict, canonical_type: str,
 # Which import sources look albums/songs up by (artist id, lowercased title) -- and which raw
 # columns hold the text each source used.
 _RAW_TITLE_SOURCES = {
-    "albums": [("lastfm", "SELECT DISTINCT raw_album_text FROM scrobbles WHERE album_id = ?"),
+    "albums": [("listenbrainz", "SELECT DISTINCT raw_album_text FROM scrobbles WHERE album_id = ?"),
                ("discogs", "SELECT DISTINCT raw_title_text FROM vinyl_holdings WHERE album_id = ?")],
-    "songs": [("lastfm", "SELECT DISTINCT raw_track_text FROM scrobbles WHERE song_id = ?"),
+    "songs": [("listenbrainz", "SELECT DISTINCT raw_track_text FROM scrobbles WHERE song_id = ?"),
               ("setlistfm", "SELECT DISTINCT raw_song_text FROM setlist_songs WHERE song_id = ?")],
 }
 
@@ -451,7 +451,7 @@ def merge_artists(conn, absorbed_id: int, canonical_id: int) -> dict:
             journal["alias_rekeyed"].append([alias_id, key])
 
     note = f"merged from duplicate artist id {absorbed_id} on {datetime.now():%Y-%m-%d}"
-    for source in ("lastfm", "setlistfm", "discogs"):
+    for source in ("listenbrainz", "setlistfm", "discogs"):
         _upsert_alias(conn, journal, source, absorbed["name"].strip().lower(), "artist", canonical_id, note)
 
     _move_artist_extras(conn, journal, rows_moved, absorbed_id, canonical_id)
@@ -502,12 +502,12 @@ def merge_albums(conn, absorbed_id: int, canonical_id: int, identity: dict | Non
     note = f"merged from duplicate album id {absorbed_id} on {datetime.now():%Y-%m-%d}"
     moved_vinyl = journal["moved"].get("vinyl_holdings.album_id", [])
     moved_scrobbles = journal["moved"].get("scrobbles.album_id", [])
-    titles = {"discogs": {absorbed["title"]}, "lastfm": {absorbed["title"]}}
+    titles = {"discogs": {absorbed["title"]}, "listenbrainz": {absorbed["title"]}}
     if moved_vinyl:
         titles["discogs"] |= {r[0] for r in conn.execute(
             f"SELECT DISTINCT raw_title_text FROM vinyl_holdings WHERE id IN ({','.join('?' * len(moved_vinyl))})", moved_vinyl)}
     if moved_scrobbles:
-        titles["lastfm"] |= {r[0] for r in conn.execute(
+        titles["listenbrainz"] |= {r[0] for r in conn.execute(
             "SELECT DISTINCT raw_album_text FROM scrobbles WHERE album_id = ? AND raw_album_text IS NOT NULL "
             "AND id IN (SELECT value FROM json_each(?))", (canonical_id, json.dumps(moved_scrobbles)))}
     for source, raw_titles in titles.items():
@@ -560,9 +560,9 @@ def merge_songs(conn, absorbed_id: int, canonical_id: int, identity: dict | None
     note = f"merged from duplicate song id {absorbed_id} on {datetime.now():%Y-%m-%d}"
     moved_sc = journal["moved"].get("scrobbles.song_id", [])
     moved_sl = journal["moved"].get("setlist_songs.song_id", [])
-    titles = {"lastfm": {absorbed["title"]}, "setlistfm": {absorbed["title"]}}
+    titles = {"listenbrainz": {absorbed["title"]}, "setlistfm": {absorbed["title"]}}
     if moved_sc:
-        titles["lastfm"] |= {r[0] for r in conn.execute(
+        titles["listenbrainz"] |= {r[0] for r in conn.execute(
             "SELECT DISTINCT raw_track_text FROM scrobbles WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(moved_sc),))}
     if moved_sl:
         titles["setlistfm"] |= {r[0] for r in conn.execute(

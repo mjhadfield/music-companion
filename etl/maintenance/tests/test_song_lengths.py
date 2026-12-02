@@ -61,18 +61,23 @@ class SongLengthTests(unittest.TestCase):
         self.assertEqual(self.length(101), (372000, "pressing"))           # a remaster is the same track
         self.assertEqual(self.length(102), (None, None))                   # a live version: not the studio length
 
-    def test_lastfm_for_the_rest_and_lines_never_played(self):
+    def test_listenbrainz_for_the_rest_and_lines_with_mbids(self):
         song_lengths.from_tracklists(self.conn)
-        os.environ["LASTFM_API_KEY"] = "test-key"
-        answers = {"Sweet Leaf (Live)": 331000, "Embryo": 23000}
-        with mock.patch.object(song_lengths, "lastfm_length", lambda s, k, artist, title: answers.get(title)), \
-                mock.patch.object(song_lengths, "LASTFM_GAP", 0):
+        self.conn.execute("UPDATE songs SET mbid = 'rec-sweet-live' WHERE id = 102")
+        self.conn.execute(
+            "INSERT INTO album_tracklists (album_id, position, number, title, recording_mbid, length_ms) VALUES (20, 4, '4', 'Embryo', 'rec-embryo', NULL)"
+        )
+        self.conn.commit()
+        os.environ["LISTENBRAINZ_TOKEN"] = "test-token"
+        answers = {"rec-sweet-live": 331000, "rec-embryo": 23000}
+        with mock.patch.object(song_lengths, "listenbrainz_lengths", lambda s, tok, mbids: {m: answers.get(m) for m in mbids}), \
+                mock.patch.object(song_lengths, "LB_GAP", 0):
             song_lengths.run(100, log=lambda *_: None)
-        self.assertEqual(self.length(102), (331000, "lastfm"))
-        rows = dict(self.conn.execute("SELECT title, length_ms FROM track_lengths WHERE album_id = 10"))
-        self.assertEqual(rows, {"Embryo": 23000})                          # Embryo, never played, has a length now
+        self.assertEqual(self.length(102), (331000, "listenbrainz"))
+        rows = dict(self.conn.execute("SELECT title, length_ms FROM track_lengths WHERE album_id = 20"))
+        self.assertEqual(rows, {"Embryo": 23000})
         # nothing asked twice: a second run has nothing left to look up
-        with mock.patch.object(song_lengths, "lastfm_length", side_effect=AssertionError("asked again")):
+        with mock.patch.object(song_lengths, "listenbrainz_lengths", side_effect=AssertionError("asked again")):
             song_lengths.run(100, log=lambda *_: None)
 
 
