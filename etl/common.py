@@ -65,6 +65,11 @@ def connect() -> sqlite3.Connection:
         raise SystemExit(f"{DB_PATH} doesn't exist yet -- run `python etl/init_db.py` first.")
     conn = sqlite3.connect(DB_PATH, timeout=15)  # background sweeps + UI writes can briefly overlap
     conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 
@@ -211,7 +216,7 @@ def get_or_create_artist(
         if override_key in cache:
             return cache[override_key]
         artist_id = _find_override(conn, source, name.strip().lower(), "artist")
-        if artist_id is not None:
+        if artist_id is not None and conn.execute("SELECT 1 FROM artists WHERE id = ?", (artist_id,)).fetchone():
             cache[override_key] = artist_id
             if mbid:
                 _set_mbid_if_free(conn, "artists", artist_id, mbid)
@@ -270,6 +275,17 @@ def get_or_create_artist(
     return artist_id
 
 
+def _album_credits_artist(conn: sqlite3.Connection, album_id: int, artist_id: int) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM albums al WHERE al.id = ? AND (
+             al.artist_id = ?
+             OR EXISTS (SELECT 1 FROM album_artists aa WHERE aa.album_id = al.id AND aa.artist_id = ?)
+             OR EXISTS (SELECT 1 FROM artists ar WHERE ar.id = al.artist_id AND ar.mbid = ?)
+           ) LIMIT 1""",
+        (album_id, artist_id, artist_id, VARIOUS_ARTISTS_MBID),
+    ).fetchone() is not None
+
+
 def get_or_create_album(
     conn: sqlite3.Connection,
     cache: dict,
@@ -324,7 +340,7 @@ def get_or_create_album(
         if override_key in cache:
             return learn(cache[override_key], None)
         album_id = _find_override(conn, source, source_key, "album")
-        if album_id is not None:
+        if album_id is not None and conn.execute("SELECT 1 FROM albums WHERE id = ?", (album_id,)).fetchone():
             cache[override_key] = album_id
             if mbid:
                 _set_mbid_if_free(conn, "albums", album_id, mbid)
@@ -355,18 +371,18 @@ def get_or_create_album(
         looked_up = rg is not False
         if rg:
             row = conn.execute("SELECT id FROM albums WHERE mbid = ?", (rg,)).fetchone()
-            if row:
+            if row and _album_credits_artist(conn, row[0], primary_artist_id):
                 return learn(row[0], "release group")  # an exact MusicBrainz match: linked automatically
             mbid = mbid or rg  # a new album (or a title match below) gets the release group, never the release
         elif not other:
             unresolved = True
 
     if mbid:
-        mbid_key = ("mbid", mbid)
+        mbid_key = ("mbid", primary_artist_id, mbid)
         if mbid_key in cache:
             return learn(cache[mbid_key], None)
         row = conn.execute("SELECT id FROM albums WHERE mbid = ?", (mbid,)).fetchone()
-        if row:
+        if row and _album_credits_artist(conn, row[0], primary_artist_id):
             cache[mbid_key] = cache[title_key] = row[0]
             return learn(row[0], "release group")
 
@@ -383,7 +399,7 @@ def get_or_create_album(
         else:
             cur = conn.execute(
                 "INSERT INTO albums (artist_id, title, year, mbid) VALUES (?, ?, ?, ?)",
-                (primary_artist_id, title, year, mbid or None),
+                (primary_artist_id, title, year, None),
             )
             album_id = cur.lastrowid
             created = True
@@ -397,7 +413,7 @@ def get_or_create_album(
         cache[title_key] = album_id
     if mbid:
         _set_mbid_if_free(conn, "albums", album_id, mbid)
-        cache[("mbid", mbid)] = album_id
+        cache[("mbid", primary_artist_id, mbid)] = album_id
     if unresolved:
         record_event(conn, "unresolved_release", "album", album_id,
                      {"release": release_mbid, "title": title, "why": "not on MusicBrainz" if looked_up else "not looked up yet"})
@@ -456,17 +472,21 @@ def get_or_create_song(
     song from scratch."""
     is_track = False
     if lastfm_id:
-        if ("track", lastfm_id) in cache:
-            return cache[("track", lastfm_id)]
-        row = conn.execute("SELECT song_id FROM song_tracks WHERE track_mbid = ?", (lastfm_id,)).fetchone()
+        if ("track", artist_id, lastfm_id) in cache:
+            return cache[("track", artist_id, lastfm_id)]
+        row = conn.execute(
+            "SELECT st.song_id FROM song_tracks st JOIN songs s ON s.id = st.song_id "
+            "WHERE st.track_mbid = ? AND s.artist_id = ?",
+            (lastfm_id, artist_id),
+        ).fetchone()
         if row:
-            cache[("track", lastfm_id)] = row[0]
+            cache[("track", artist_id, lastfm_id)] = row[0]
             return row[0]
         recording, is_track = classify_lastfm_track_id(conn, lastfm_id, release_mbid)
         if recording:
             mbid = mbid or recording
         else:
-            row = conn.execute("SELECT id FROM songs WHERE mbid = ?", (lastfm_id,)).fetchone()
+            row = conn.execute("SELECT id FROM songs WHERE mbid = ? AND artist_id = ?", (lastfm_id, artist_id)).fetchone()
             if row:  # a song still carrying this unsorted id as its mbid (pre-conversion data)
                 return row[0]
 
@@ -474,7 +494,7 @@ def get_or_create_song(
         if is_track:
             conn.execute("INSERT OR IGNORE INTO song_tracks (track_mbid, song_id, release_mbid, source) VALUES (?, ?, ?, ?)",
                          (lastfm_id, song_id, release_mbid, source))
-            cache[("track", lastfm_id)] = song_id
+            cache[("track", artist_id, lastfm_id)] = song_id
         return song_id
 
     if source:
@@ -506,10 +526,10 @@ def get_or_create_song(
             return learn(hit)
 
     if mbid:
-        mbid_key = ("mbid", mbid)
+        mbid_key = ("mbid", artist_id, mbid)
         if mbid_key in cache:
             return learn(cache[mbid_key])
-        row = conn.execute("SELECT id FROM songs WHERE mbid = ?", (mbid,)).fetchone()
+        row = conn.execute("SELECT id FROM songs WHERE mbid = ? AND artist_id = ?", (mbid, artist_id)).fetchone()
         if row:
             cache[mbid_key] = cache[key] = row[0]
             return learn(row[0])
@@ -526,14 +546,14 @@ def get_or_create_song(
         else:
             cur = conn.execute(
                 "INSERT INTO songs (artist_id, album_id, title, mbid) VALUES (?, ?, ?, ?)",
-                (artist_id, album_id, title, mbid or None),
+                (artist_id, album_id, title, None),
             )
             song_id = cur.lastrowid
             record_event(conn, "new_song", "song", song_id, {"title": title, "artistId": artist_id, "albumId": album_id, "mbid": mbid, "source": source})
         cache[key] = song_id
     if mbid:
         _set_mbid_if_free(conn, "songs", song_id, mbid)
-        cache[("mbid", mbid)] = song_id
+        cache[("mbid", artist_id, mbid)] = song_id
     if album_id:
         conn.execute("UPDATE songs SET album_id = ? WHERE id = ? AND album_id IS NULL", (album_id, song_id))
     return learn(song_id)

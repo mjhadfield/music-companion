@@ -23,7 +23,7 @@ Three parts, as with the genre fill:
 import json
 
 import merge
-from common import RELEASE_PARENT_KEY, RESOLVE_KEY, connect as db_connect
+from common import RELEASE_PARENT_KEY, RESOLVE_KEY, artist_mbid_sets, connect as db_connect
 
 KINDS = ("album", "ep", "live", "single", "compilation", "other")
 MAIN = ("album", "ep", "live")
@@ -47,29 +47,56 @@ def classify(primary: str | None, secondary: list[str]) -> str:
     return {"Album": "album", "EP": "ep"}.get(primary, "other")
 
 
-def _mb_types(conn) -> tuple[dict, dict, dict]:
-    """From the cache: release group -> (primary, secondaries); release -> its group's types; release ->
-    group id. Only payloads that carry secondary types count -- the genre browse has the primary type
-    alone, which can't tell a studio album from a compilation."""
-    groups, parents, resolved = {}, {}, {}
-    for key, payload in conn.execute(
-            "SELECT key, payload_json FROM mb_cache WHERE key LIKE 'lookup:release-group:%' OR key LIKE 'browse:release-groups:%' "
-            "OR key LIKE 'lookup:release-parent:%' OR key LIKE 'resolve:release-group:%'"):
+def _chunks(items: list[str] | list[int], size: int = 800):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def _mb_types(conn, *, album_mbids: set[str] | None = None, artist_mbids: set[str] | None = None) -> tuple[dict, dict, dict, set[str]]:
+    """From the cache: (release group -> (primary, secondaries), release -> group types,
+    release -> group id, gone mbids). When album_mbids is given, fetches only the needed cache keys."""
+    groups, parents, resolved, gone = {}, {}, {}, set()
+
+    def ingest(key: str, payload: str) -> None:
         try:
             data = json.loads(payload)
         except ValueError:
-            continue
+            return
         if key.startswith("resolve:"):
-            if isinstance(data, str):
-                resolved[key.split(":", 2)[2]] = data
-            continue
+            mbid = key.split(":", 2)[2]
+            if data is None:
+                gone.add(mbid)
+            elif isinstance(data, str):
+                resolved[mbid] = data
+            return
         for rg in data if isinstance(data, list) else [data]:
             if isinstance(rg, dict) and rg.get("mbid") and "secondaryTypes" in rg:
                 t = (rg.get("primaryType"), rg.get("secondaryTypes") or [])
                 groups[rg["mbid"]] = t
                 if key.startswith("lookup:release-parent:"):
                     parents[key.split(":", 2)[2]] = t
-    return groups, parents, resolved
+
+    if album_mbids is not None:
+        mbids = sorted(album_mbids)
+        resolve_keys = [RESOLVE_KEY.format(m) for m in mbids]
+        for chunk in _chunks(resolve_keys):
+            for k, p in conn.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({','.join('?' * len(chunk))})", chunk):
+                ingest(k, p)
+        group_mbids = sorted(album_mbids | {g for g in resolved.values() if isinstance(g, str)})
+        keys = (
+            [f"lookup:release-group:{m}" for m in group_mbids]
+            + [RELEASE_PARENT_KEY.format(m) for m in mbids]
+            + [f"browse:release-groups:{am}" for am in sorted(artist_mbids or ())]
+        )
+        for chunk in _chunks(keys):
+            for k, p in conn.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({','.join('?' * len(chunk))})", chunk):
+                ingest(k, p)
+        return groups, parents, resolved, gone
+
+    for prefix in ("lookup:release-group:*", "browse:release-groups:*", "lookup:release-parent:*", "resolve:release-group:*"):
+        for key, payload in conn.execute("SELECT key, payload_json FROM mb_cache WHERE key GLOB ?", (prefix,)):
+            ingest(key, payload)
+    return groups, parents, resolved, gone
 
 
 def mb_type(mbid: str | None, groups: dict, parents: dict, resolved: dict) -> tuple | None:
@@ -102,20 +129,35 @@ def plan(conn, artist_id: int | None = None) -> list[dict]:
       check    MusicBrainz says single/EP but the album has too many songs for one (TOO_MANY) --
                left untyped: its id is probably wrong
     artist_id: only the albums crediting that artist (as the artist page lists them)."""
-    groups, parents, resolved = _mb_types(conn)
-    # resolve:release-group: caches None only on a 404 for both the group and the release lookup
-    gone = {k.split(":", 2)[2] for (k,) in conn.execute(
-        "SELECT key FROM mb_cache WHERE key LIKE 'resolve:release-group:%' AND payload_json = 'null'")}
     where = "WHERE al.id IN (SELECT album_id FROM album_artists WHERE artist_id = ?)" if artist_id else ""
     rows = conn.execute(f"""
         SELECT al.id, al.title, al.mbid, al.release_type, al.release_type_source, ar.id, ar.name,
                (SELECT count(*) FROM scrobbles s WHERE s.album_id = al.id),
                (SELECT count(*) FROM vinyl_holdings v WHERE v.album_id = al.id), al.year
         FROM albums al JOIN artists ar ON ar.id = al.artist_id {where}""", (artist_id,) if artist_id else ()).fetchall()
-    filed = dict(conn.execute("SELECT album_id, count(*) FROM songs WHERE album_id IS NOT NULL GROUP BY album_id"))
-    played = dict(conn.execute("SELECT album_id, count(DISTINCT song_id) FROM scrobbles WHERE album_id IS NOT NULL GROUP BY album_id"))
+    if artist_id is not None:
+        aids = [r[0] for r in rows]
+        if not aids:
+            return []
+        owner_ids = sorted({artist_id, *(r[5] for r in rows)})
+        mbid_sets = artist_mbid_sets(conn, owner_ids)
+        artist_mbids = set().union(*mbid_sets.values()) if mbid_sets else set()
+        groups, parents, resolved, gone = _mb_types(
+            conn,
+            album_mbids={r[2] for r in rows if r[2]},
+            artist_mbids=artist_mbids,
+        )
+        filed, played = {}, {}
+        for chunk in _chunks(aids):
+            marks = ",".join("?" * len(chunk))
+            filed.update(conn.execute(f"SELECT album_id, count(*) FROM songs WHERE album_id IN ({marks}) GROUP BY album_id", chunk))
+            played.update(conn.execute(f"SELECT album_id, count(DISTINCT song_id) FROM scrobbles WHERE album_id IN ({marks}) GROUP BY album_id", chunk))
+    else:
+        groups, parents, resolved, gone = _mb_types(conn)
+        filed = dict(conn.execute("SELECT album_id, count(*) FROM songs WHERE album_id IS NOT NULL GROUP BY album_id"))
+        played = dict(conn.execute("SELECT album_id, count(DISTINCT song_id) FROM scrobbles WHERE album_id IS NOT NULL GROUP BY album_id"))
     out = []
-    for aid, title, mbid, cur, source, artist_id, artist, plays, vinyl, year in rows:
+    for aid, title, mbid, cur, source, row_artist_id, artist, plays, vinyl, year in rows:
         t = mb_type(mbid, groups, parents, resolved)
         kind = classify(*t) if t else None
         songs = max(filed.get(aid, 0), played.get(aid, 0))
@@ -131,7 +173,7 @@ def plan(conn, artist_id: int | None = None) -> list[dict]:
             status = "set"
         else:
             status = "same" if cur == kind else "change"
-        out.append({"albumId": aid, "title": title, "year": year, "mbid": mbid, "artistId": artist_id, "artist": artist, "plays": plays, "vinyl": vinyl, "songs": songs,
+        out.append({"albumId": aid, "title": title, "year": year, "mbid": mbid, "artistId": row_artist_id, "artist": artist, "plays": plays, "vinyl": vinyl, "songs": songs,
                     "current": cur, "source": source, "kind": kind, "mbTypes": [t[0], *t[1]] if t else None, "status": status})
     return out
 
@@ -183,7 +225,11 @@ def set_type(c, album_id: int, kind: str | None) -> dict:
         raise merge.MergeError(f"unknown release type {kind!r}")
     if kind is None:
         row = c.execute("SELECT mbid FROM albums WHERE id = ?", (album_id,)).fetchone()
-        t = mb_type(row[0], *_mb_types(c)) if row and row[0] else None
+        if row and row[0]:
+            groups, parents, resolved, _gone = _mb_types(c, album_mbids={row[0]})
+            t = mb_type(row[0], groups, parents, resolved)
+        else:
+            t = None
         changes = {"release_type": classify(*t) if t else None, "release_type_source": "musicbrainz" if t else None}
     else:
         changes = {"release_type": kind, "release_type_source": "manual"}

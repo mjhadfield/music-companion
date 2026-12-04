@@ -103,6 +103,7 @@
     <button data-tab="tracklists">Tracklists</button>
     <button data-tab="wrongalbum">Wrong album</button>
     <button data-tab="recordings">Recording ids</button>
+    <button data-tab="dupscrobbles">Duplicate scrobbles</button>
     <button data-tab="activity">Activity</button>
   </div>
 
@@ -148,6 +149,7 @@
   <section data-panel="wrongalbum" hidden><div class="card" id="wrongalbum"></div></section>
 
   <section data-panel="recordings" hidden><div id="recordings"></div></section>
+  <section data-panel="dupscrobbles" hidden><div class="card" id="dupscrobbles"></div></section>
 
   <section data-panel="activity" hidden>
     <div class="card"><div id="activity"></div></div>
@@ -810,13 +812,23 @@ async function loadLibrary(more = false) {
   if (!more) {
     const total = data.counts.edition + data.counts.possible + data.counts.variant;
     lib.innerHTML = `<div class="lib-head">
-        <div class="chips">${LIB_KINDS.map(([k, label]) => `<button class="chip filter-chip" data-kind="${k}" aria-pressed="${k === libKind}">${label} <span class="meta">${fmtNum(k === "all" ? total : data.counts[k])}</span></button>`).join("")}
+        <div class="toolbar"><div class="chips">${LIB_KINDS.map(([k, label]) => `<button class="chip filter-chip" data-kind="${k}" aria-pressed="${k === libKind}">${label} <span class="meta">${fmtNum(k === "all" ? total : data.counts[k])}</span></button>`).join("")}
           <button class="chip filter-chip" data-role="split" aria-pressed="${libSplit}" title="Its live shows sit on one row and its plays on another — merging fixes every live count">Live split only <span class="meta">${fmtNum(data.counts.split)}</span></button></div>
+          <span class="spacer"></span>
+          <button class="small good" data-role="queue-safe" hidden></button></div>
         <p class="sec-note">${LIB_NOTES[libKind]}</p>
         <div class="kbd-help"><span><kbd>j</kbd>/<kbd>k</kbd> move</span><span><kbd>m</kbd> queue merge</span><span><kbd>d</kbd> not the same / keep separate</span><span><kbd>s</kbd> skip</span></div>
       </div><div data-role="list"></div><div data-role="more"></div>`;
     lib.querySelectorAll("[data-kind]").forEach((b) => b.addEventListener("click", () => { libKind = b.dataset.kind; loadLibrary(); }));
     lib.querySelector("[data-role='split']").addEventListener("click", () => { libSplit = !libSplit; loadLibrary(); });
+    lib.querySelector("[data-role='queue-safe']").addEventListener("click", () => {
+      const items = [...lib.querySelectorAll("[data-role='list'] .review-item[data-kind='edition']:not(.done):not(.queued)")].filter((el) => el.querySelector("input[type='checkbox']:checked"));
+      if (!items.length) return;
+      items.forEach((el) => el.querySelector("[data-key='m']")?.click());
+      const btn = lib.querySelector("[data-role='queue-safe']");
+      if (btn) { btn.textContent = "Queue all safe (0)"; btn.disabled = true; }
+      toast(`${plural(items.length, "safe merge")} queued — Review & apply checks each one first`);
+    });
     libKeys.reset();
   }
   const list = lib.querySelector("[data-role='list']");
@@ -826,6 +838,9 @@ async function loadLibrary(more = false) {
     list.appendChild(el);
   }
   if (!list.children.length) list.innerHTML = `<div class="empty">Nothing here${q ? ` for “${esc(q)}”` : ""}.</div>`;
+  const safeCount = [...list.querySelectorAll(".review-item[data-kind='edition']:not(.done):not(.queued)")].filter((el) => el.querySelector("input[type='checkbox']:checked")).length;
+  const safeBtn = lib.querySelector("[data-role='queue-safe']");
+  if (safeBtn) { safeBtn.hidden = !safeCount; safeBtn.textContent = `Queue all safe (${fmtNum(safeCount)})`; safeBtn.disabled = !safeCount; }
   if (!more) libKeys.first();
   const shown = libOffset + data.items.length;
   const moreEl = lib.querySelector("[data-role='more']");
@@ -847,7 +862,7 @@ document.addEventListener("keydown", (e) => {
   if (t === "dupes" && dupeArtist && dupeMode === "artist") { e.preventDefault(); nextDupe(); }
 });
 
-let splitsView = null, tracklistsView = null;
+let splitsView = null, tracklistsView = null, dupScrobblesView = null;
 const tabs = mountTabs(document.getElementById("tabs"), {
   live: loadLiveQueue,
   dupes: loadDupeQueue,
@@ -855,6 +870,7 @@ const tabs = mountTabs(document.getElementById("tabs"), {
   splits: () => (splitsView = mountSplits(document.getElementById("splits"), { basket })).load(),
   tracklists: () => (tracklistsView = mountTracklists(document.getElementById("tracklists"))).load(),
   wrongalbum: () => mountWrongAlbums(document.getElementById("wrongalbum")).load(),
+  dupscrobbles: () => (dupScrobblesView = mountDupScrobbles(document.getElementById("dupscrobbles"), { basket, setCount: (n) => tabs.setCount("dupscrobbles", n) })).load(),
   activity: () => mountActivity(document.getElementById("activity"), { entityType: "song", limit: 60 }),
 }, {
   onSubpath: (tab, sub) => {
@@ -865,6 +881,7 @@ const tabs = mountTabs(document.getElementById("tabs"), {
     if (tab === "tracklists") { if (!tracklistsView) (tracklistsView = mountTracklists(document.getElementById("tracklists"))).load(); tracklistsView.open(parseInt(sub, 10)); }
   },
 });
+api("/api/songs/duplicate-scrobbles?limit=1").then(({ ok, data }) => { if (ok && data.within5) tabs.setCount("dupscrobbles", data.within5); });
 </script>
 </body>
 </html>

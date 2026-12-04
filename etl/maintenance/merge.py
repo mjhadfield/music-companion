@@ -174,6 +174,24 @@ def _move_album_parts(conn, journal: dict, absorbed_id: int, canonical_id: int) 
     journal["album_parts"] = {"orig": orig, "inserted": inserted}
 
 
+def _move_track_lengths(conn, journal: dict, rows_moved: dict, absorbed_id: int, canonical_id: int) -> None:
+    """Track lengths follow the album. Keyed (album_id, title), so lines the survivor already
+    has are dropped instead -- journaled either way for undo."""
+    if not _has_table(conn, "track_lengths"):
+        return
+    dup = "title IN (SELECT title FROM track_lengths WHERE album_id = ?)"
+    dropped = [list(r) for r in conn.execute(
+        f"SELECT title, length_ms, source FROM track_lengths WHERE album_id = ? AND {dup}",
+        (absorbed_id, canonical_id),
+    )]
+    conn.execute(f"DELETE FROM track_lengths WHERE album_id = ? AND {dup}", (absorbed_id, canonical_id))
+    moved = [r[0] for r in conn.execute("SELECT title FROM track_lengths WHERE album_id = ?", (absorbed_id,))]
+    if moved:
+        conn.execute("UPDATE track_lengths SET album_id = ? WHERE album_id = ?", (canonical_id, absorbed_id))
+    journal["track_lengths_moved"], journal["track_lengths_dropped"] = moved, dropped
+    rows_moved["track_lengths"] = len(moved)
+
+
 def set_album_parts(conn, album_id: int, part_ids: list[int], reason: str = "set of albums") -> dict:
     """The albums a set contains (see migration 011), replacing any before. [] = not a set.
     Journaled in edit_log as {"_parts": {"before", "after"}}; undo_edit puts "before" back."""
@@ -313,6 +331,37 @@ _RAW_TITLE_SOURCES = {
 }
 
 
+_RAW_ARTIST_SOURCES = [
+    ("listenbrainz", "SELECT DISTINCT raw_artist_text FROM scrobbles WHERE artist_id = ?"),
+    ("setlistfm", "SELECT DISTINCT raw_artist_text FROM setlists WHERE artist_id = ?"),
+    ("discogs", "SELECT DISTINCT raw_artist_text FROM vinyl_holdings vh JOIN albums al ON al.id = vh.album_id WHERE al.artist_id = ?"),
+]
+
+
+def alias_old_artist_names(conn, row: dict, new_name: str) -> list[int]:
+    """Importers match artists by exact lowercased name when no MBID is present -- before renaming
+    an artist, route its old name and every raw artist spelling pointing at it to this row."""
+    new_key = (new_name or "").strip().lower()
+    inserted = []
+    for source, query in _RAW_ARTIST_SOURCES:
+        raws = {row["name"]} | {r[0] for r in conn.execute(query, (row["id"],)) if r[0]}
+        for raw in raws:
+            raw_key = raw.strip().lower()
+            if not raw_key or raw_key == new_key:
+                continue
+            if conn.execute(
+                "SELECT 1 FROM alias_overrides WHERE source = ? AND source_key = ? AND canonical_type = 'artist'",
+                (source, raw_key),
+            ).fetchone():
+                continue
+            cur = conn.execute(
+                "INSERT INTO alias_overrides (source, source_key, canonical_type, canonical_id, note) VALUES (?, ?, 'artist', ?, ?)",
+                (source, raw_key, row["id"], f"renamed to {new_name!r} on {datetime.now():%Y-%m-%d}"),
+            )
+            inserted.append(cur.lastrowid)
+    return inserted
+
+
 def alias_old_titles(conn, table: str, row: dict, new_title: str) -> list[int]:
     """Importers find an album/song by exact (artist, title) -- so renaming one would make the
     next import of its OLD spelling create a fresh duplicate. Before a rename, route every
@@ -348,6 +397,8 @@ def _set_canonical_fields(conn, journal: dict, table: str, canonical_id: int, fi
     before = _row_dict(conn, table, canonical_id)
     if "title" in fields and fields["title"] != before["title"]:
         journal["alias_inserted"] += alias_old_titles(conn, table, before, fields["title"])
+    if "name" in fields and table == "artists" and fields["name"] != before["name"]:
+        journal["alias_inserted"] += alias_old_artist_names(conn, before, fields["name"])
     journal["canonical_before"].update({k: before[k] for k in fields if k not in journal["canonical_before"]})
     sets = ", ".join(f"{k} = ?" for k in fields)
     conn.execute(f"UPDATE {table} SET {sets} WHERE id = ?", (*fields.values(), canonical_id))
@@ -431,24 +482,29 @@ def merge_artists(conn, absorbed_id: int, canonical_id: int) -> dict:
     _note_rows(conn, journal, rows_moved, "artist", absorbed_id, canonical_id)
     _repoint_aliases(conn, journal, rows_moved, "artist", absorbed_id, canonical_id)
 
-    # Album/song overrides are keyed "<artist id>:<title>" -- rekey absorbed's to canonical so
-    # they keep matching after this merge (they silently went stale before).
-    prefix = f"{absorbed_id}:"
-    for alias_id, source, key, ctype, cid, note in conn.execute(
-        "SELECT id, source, source_key, canonical_type, canonical_id, note FROM alias_overrides "
-        "WHERE canonical_type IN ('album','song') AND substr(source_key, 1, ?) = ?",
-        (len(prefix), prefix),
-    ).fetchall():
-        new_key = f"{canonical_id}:{key[len(prefix):]}"
-        clash = conn.execute(
-            "SELECT 1 FROM alias_overrides WHERE source = ? AND source_key = ? AND canonical_type = ?", (source, new_key, ctype)
-        ).fetchone()
-        if clash:  # canonical already has an override for that exact title -- it wins
-            conn.execute("DELETE FROM alias_overrides WHERE id = ?", (alias_id,))
-            journal["alias_deleted"].append([alias_id, source, key, ctype, cid, note])
-        else:
-            conn.execute("UPDATE alias_overrides SET source_key = ? WHERE id = ?", (new_key, alias_id))
-            journal["alias_rekeyed"].append([alias_id, key])
+    # Album/song overrides are keyed "<artist id>:<title>" -- and live cover overrides are keyed
+    # "cover:<performer id>:<title>" -- rekey absorbed's to canonical so they keep matching after this merge.
+    for old_prefix, new_prefix, ctypes in (
+        (f"{absorbed_id}:", f"{canonical_id}:", ("album", "song")),
+        (f"cover:{absorbed_id}:", f"cover:{canonical_id}:", ("song",)),
+    ):
+        marks = ",".join("?" * len(ctypes))
+        for alias_id, source, key, ctype, cid, note in conn.execute(
+            f"SELECT id, source, source_key, canonical_type, canonical_id, note FROM alias_overrides "
+            f"WHERE canonical_type IN ({marks}) AND substr(source_key, 1, ?) = ?",
+            (*ctypes, len(old_prefix), old_prefix),
+        ).fetchall():
+            new_key = f"{new_prefix}{key[len(old_prefix):]}"
+            clash = conn.execute(
+                "SELECT 1 FROM alias_overrides WHERE source = ? AND source_key = ? AND canonical_type = ?",
+                (source, new_key, ctype),
+            ).fetchone()
+            if clash:  # canonical already has an override for that exact title -- it wins
+                conn.execute("DELETE FROM alias_overrides WHERE id = ?", (alias_id,))
+                journal["alias_deleted"].append([alias_id, source, key, ctype, cid, note])
+            else:
+                conn.execute("UPDATE alias_overrides SET source_key = ? WHERE id = ?", (new_key, alias_id))
+                journal["alias_rekeyed"].append([alias_id, key])
 
     note = f"merged from duplicate artist id {absorbed_id} on {datetime.now():%Y-%m-%d}"
     for source in ("listenbrainz", "setlistfm", "discogs"):
@@ -494,6 +550,7 @@ def merge_albums(conn, absorbed_id: int, canonical_id: int, identity: dict | Non
     _move_album_genres(conn, journal, rows_moved, absorbed_id, canonical_id)
     _move_album_tracklist(conn, journal, absorbed_id, canonical_id)
     _move_album_parts(conn, journal, absorbed_id, canonical_id)
+    _move_track_lengths(conn, journal, rows_moved, absorbed_id, canonical_id)
     _note_rows(conn, journal, rows_moved, "album", absorbed_id, canonical_id)
     _repoint_aliases(conn, journal, rows_moved, "album", absorbed_id, canonical_id)
 
@@ -636,6 +693,10 @@ def undo_merge(conn, log_id: int) -> dict:
     before = j["canonical_before"]
     if before:
         conn.execute(f"UPDATE {table} SET {', '.join(f'{k} = ?' for k in before)} WHERE id = ?", (*before.values(), canonical_id))
+    absorbed_mbid = j["absorbed_row"].get("mbid")
+    if absorbed_mbid and table in _UNIQUE_MBID:
+        if conn.execute(f"SELECT 1 FROM {table} WHERE mbid = ?", (absorbed_mbid,)).fetchone():
+            raise MergeError("The absorbed row's MusicBrainz id is now used by another row -- clear or undo that first.", "mbid_conflict")
     cols = list(j["absorbed_row"])
     conn.execute(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", [j["absorbed_row"][c] for c in cols])
 
@@ -670,7 +731,19 @@ def undo_merge(conn, log_id: int) -> dict:
             conn.execute("DELETE FROM album_parts WHERE album_id = ? AND part_album_id = ?", (a, p))
         conn.executemany("INSERT OR IGNORE INTO album_parts (album_id, part_album_id, position) VALUES (?, ?, ?)",
                          [tuple(r) for r in j["album_parts"]["orig"]])
-    if entity_type == "album":  # genres went with the album (merges from before genres have no entries)
+    if entity_type == "album":  # genres and track lengths went with the album
+        if _has_table(conn, "track_lengths"):
+            moved_tl = j.get("track_lengths_moved") or []
+            if moved_tl:
+                conn.execute(
+                    "UPDATE track_lengths SET album_id = ? WHERE album_id = ? AND title IN (SELECT value FROM json_each(?))",
+                    (absorbed_id, canonical_id, json.dumps(moved_tl)),
+                )
+            for title, length_ms, source in j.get("track_lengths_dropped") or []:
+                conn.execute(
+                    "INSERT OR IGNORE INTO track_lengths (album_id, title, length_ms, source) VALUES (?, ?, ?, ?)",
+                    (absorbed_id, title, length_ms, source),
+                )
         for table, cols in (("album_genres", "genre_id, source, votes, created_at"), ("genre_hidden", "genre_id, created_at")):
             moved = j.get(f"{table}_moved") or []
             if moved:
@@ -700,7 +773,7 @@ def undo_merge(conn, log_id: int) -> dict:
 # -- Identity edits --------------------------------------------------------------------------
 
 EDITABLE = {"artists": {"mbid", "name"}, "albums": {"mbid", "title", "year", "cover_status", "cover_updated_at", "release_type", "release_type_source"},
-            "songs": {"mbid", "title", "album_id"}, "vinyl_holdings": {"album_id", "mb_release_id", "disc_colour", "cover_file", "display_title", "release_year",
+            "songs": {"mbid", "title", "album_id", "length_source"}, "vinyl_holdings": {"album_id", "mb_release_id", "disc_colour", "cover_file", "display_title", "release_year",
                                # the Discogs-owned fields: changed only by applying a "Changed on Discogs" Inbox item
                                "media_condition", "sleeve_condition", "rating", "notes", "catalog_number", "label", "format", "date_added",
                                "press_kind", "press_year"}}
@@ -719,6 +792,19 @@ def edit_entity(conn, entity_type: str, entity_id: int, changes: dict, reason: s
     unknown = set(changes) - EDITABLE[table]
     if unknown:
         raise MergeError(f"can't edit {sorted(unknown)} here")
+    row_keys = set(row.keys())
+    if (
+        table == "songs"
+        and "mbid" in changes
+        and changes["mbid"]
+        and changes["mbid"] != row["mbid"]
+        and "length_source" not in changes
+        and "length_ms" in row_keys
+        and "length_source" in row_keys
+        and row["length_ms"] is None
+        and row["length_source"] == "none"
+    ):
+        changes = {**changes, "length_source": None}
     diff = {k: [row[k], v] for k, v in changes.items() if row[k] != v}
     if not diff:
         return {"editId": None, "changes": {}}
@@ -730,6 +816,8 @@ def edit_entity(conn, entity_type: str, entity_id: int, changes: dict, reason: s
             raise err
     if "title" in diff:
         alias_old_titles(conn, table, row, diff["title"][1])
+    if "name" in diff and table == "artists":
+        alias_old_artist_names(conn, row, diff["name"][1])
     conn.execute(f"UPDATE {table} SET {', '.join(f'{k} = ?' for k in diff)} WHERE id = ?", (*[v[1] for v in diff.values()], entity_id))
     cur = conn.execute(
         "INSERT INTO edit_log (entity_type, entity_id, entity_name, changes_json, reason) VALUES (?, ?, ?, ?, ?)",
@@ -832,6 +920,8 @@ def _undo_created(conn, album_id: int) -> None:
     conn.execute("DELETE FROM album_parts WHERE album_id = ? OR part_album_id = ?", (album_id, album_id))
     conn.execute("DELETE FROM album_tracklists WHERE album_id = ?", (album_id,))
     conn.execute("DELETE FROM album_tracklist_sources WHERE album_id = ?", (album_id,))
+    if _has_table(conn, "track_lengths"):
+        conn.execute("DELETE FROM track_lengths WHERE album_id = ?", (album_id,))
     conn.execute("DELETE FROM genre_hidden WHERE album_id = ?", (album_id,))
     conn.execute("DELETE FROM album_artists WHERE album_id = ?", (album_id,))
     conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
@@ -900,10 +990,13 @@ def _undo_split(conn, d: dict) -> None:
         conn.execute(f"UPDATE {table} SET album_id = ? WHERE album_id = ?", (back, new))
     conn.execute("UPDATE alias_overrides SET canonical_id = ? WHERE canonical_type = 'album' AND canonical_id = ?", (back, new))
     conn.execute("DELETE FROM review_marks WHERE entity_type = 'album' AND entity_id = ?", (new,))
+    conn.execute("DELETE FROM notes WHERE entity_type = 'album' AND entity_id = ?", (new,))
     conn.execute("DELETE FROM album_genres WHERE album_id = ?", (new,))
     conn.execute("DELETE FROM album_parts WHERE album_id = ? OR part_album_id = ?", (new, new))
     conn.execute("DELETE FROM album_tracklists WHERE album_id = ?", (new,))
     conn.execute("DELETE FROM album_tracklist_sources WHERE album_id = ?", (new,))
+    if _has_table(conn, "track_lengths"):
+        conn.execute("DELETE FROM track_lengths WHERE album_id = ?", (new,))
     conn.execute("DELETE FROM genre_hidden WHERE album_id = ?", (new,))
     conn.execute("DELETE FROM album_artists WHERE album_id = ?", (new,))
     conn.execute("DELETE FROM albums WHERE id = ?", (new,))
@@ -1062,10 +1155,18 @@ def move_song_plays(conn, from_album: int, to_album: int, song_ids: list[int], r
 
 
 def _undo_move_song_plays(conn, d: dict) -> None:
+    back, to = d["from"], d["to"]
+    if not _row_dict(conn, "albums", back) or not _row_dict(conn, "albums", to):
+        raise MergeError("One of those albums has been merged away since -- undo that first.", "gone")
+    for table, key in (("scrobbles", "scrobbleIds"), ("songs", "songIds")):
+        ids = json.dumps(d[key])
+        moved_again = conn.execute(f"SELECT count(*) FROM {table} WHERE id IN (SELECT value FROM json_each(?)) AND album_id != ?", (ids, to)).fetchone()[0]
+        if moved_again:
+            raise MergeError(f"Some of those {table} have moved again since -- undo the later change first.", "diverged")
     conn.execute("UPDATE scrobbles SET album_id = ? WHERE id IN (SELECT value FROM json_each(?)) AND album_id = ?",
-                 (d["from"], json.dumps(d["scrobbleIds"]), d["to"]))
+                 (back, json.dumps(d["scrobbleIds"]), to))
     conn.execute("UPDATE songs SET album_id = ? WHERE id IN (SELECT value FROM json_each(?)) AND album_id = ?",
-                 (d["from"], json.dumps(d["songIds"]), d["to"]))
+                 (back, json.dumps(d["songIds"]), to))
 
 
 def _undo_move_plays(conn, d: dict) -> None:
@@ -1102,6 +1203,8 @@ def _undo_created_artist(conn, artist_id: int) -> None:
     for table in ("albums", "songs", "scrobbles", "setlists", "album_artists", "artist_links"):
         if conn.execute(f"SELECT 1 FROM {table} WHERE artist_id = ? LIMIT 1", (artist_id,)).fetchone():
             raise MergeError("That artist has albums, songs, plays or links now -- undo those first.", "diverged")
+    if _has_table(conn, "artist_mb_aliases") and conn.execute("SELECT 1 FROM artist_mb_aliases WHERE artist_id = ? LIMIT 1", (artist_id,)).fetchone():
+        raise MergeError("That artist has MusicBrainz aliases now -- remove those first.", "diverged")
     if conn.execute("SELECT 1 FROM artist_links WHERE linked_artist_id = ? LIMIT 1", (artist_id,)).fetchone():
         raise MergeError("Another artist is linked to that one now -- unlink it first.", "diverged")
     for table, col in (("review_marks", "entity_id"), ("notes", "entity_id")):
@@ -1134,6 +1237,8 @@ def move_album_to_artist(conn, album_id: int, to_artist: int, reason: str, keep_
         raise MergeError("Some of its songs have been played from other albums too -- move those plays first.")
     if conn.execute(f"SELECT 1 FROM scrobbles WHERE album_id = ? AND song_id NOT IN ({marks})", (album_id, *songs)).fetchone():
         raise MergeError("Plays of songs filed elsewhere are on that album -- move those first.")
+    if _has_table(conn, "track_links") and conn.execute(f"SELECT 1 FROM track_links WHERE album_id = ? AND song_id NOT IN ({marks})", (album_id, *songs)).fetchone():
+        raise MergeError("Hand-matched track links on that album point to songs filed elsewhere -- clear those first.")
     if conn.execute(f"SELECT 1 FROM setlist_songs WHERE song_id IN ({marks})", songs).fetchone():
         raise MergeError("Some of its songs were seen live under the old artist -- relink those first.")
     if conn.execute(f"SELECT 1 FROM alias_overrides WHERE (canonical_type = 'song' AND canonical_id IN ({marks})) OR (canonical_type = 'album' AND canonical_id = ?)",
@@ -1207,6 +1312,238 @@ def unlink_artists(conn, a: int, b: int, reason: str = "unlinked artists") -> di
     return {"editId": edit_id}
 
 
+def delete_scrobbles(conn, scrobble_ids: list[int], reason: str = "remove duplicate scrobbles") -> dict:
+    """Delete reviewed scrobbles (plus dependent scrobble_releases / scrobble_tracks rows) while
+    journaling every deleted row in edit_log for full undo."""
+    ids = sorted({int(i) for i in scrobble_ids})
+    if not ids:
+        raise MergeError("no scrobbles specified")
+    marks = ",".join("?" * len(ids))
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(scrobbles)")]
+    rows = conn.execute(f"SELECT {', '.join(cols)} FROM scrobbles WHERE id IN ({marks}) ORDER BY id", ids).fetchall()
+    if len(rows) != len(ids):
+        raise MergeError("one or more scrobbles no longer exist", "not_found")
+    scrobble_rows = [dict(zip(cols, r)) for r in rows]
+    rel_rows = (
+        [list(r) for r in conn.execute(f"SELECT scrobble_id, release_mbid FROM scrobble_releases WHERE scrobble_id IN ({marks})", ids)]
+        if _has_table(conn, "scrobble_releases") else []
+    )
+    trk_rows = (
+        [list(r) for r in conn.execute(f"SELECT scrobble_id, lastfm_mbid FROM scrobble_tracks WHERE scrobble_id IN ({marks})", ids)]
+        if _has_table(conn, "scrobble_tracks") else []
+    )
+    if _has_table(conn, "scrobble_releases"):
+        conn.execute(f"DELETE FROM scrobble_releases WHERE scrobble_id IN ({marks})", ids)
+    if _has_table(conn, "scrobble_tracks"):
+        conn.execute(f"DELETE FROM scrobble_tracks WHERE scrobble_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM scrobbles WHERE id IN ({marks})", ids)
+    first_song = next((r["song_id"] for r in scrobble_rows if r.get("song_id")), 0)
+    payload = {"scrobbles": scrobble_rows, "scrobble_releases": rel_rows, "scrobble_tracks": trk_rows}
+    label = f"{len(scrobble_rows)} duplicate scrobble{'' if len(scrobble_rows) == 1 else 's'}"
+    edit_id = conn.execute(
+        "INSERT INTO edit_log (entity_type, entity_id, entity_name, changes_json, reason) VALUES ('song', ?, ?, ?, ?)",
+        (first_song, label, json.dumps({"_deleteScrobbles": payload}), reason),
+    ).lastrowid
+    return {"editId": edit_id, "deleted": len(scrobble_rows)}
+
+
+def _undo_delete_scrobbles(conn, d: dict) -> None:
+    scrobble_rows = d.get("scrobbles") or []
+    if not scrobble_rows:
+        return
+    ids = [int(r["id"]) for r in scrobble_rows]
+    marks = ",".join("?" * len(ids))
+    if conn.execute(f"SELECT 1 FROM scrobbles WHERE id IN ({marks}) LIMIT 1", ids).fetchone():
+        raise MergeError("One or more of those scrobble ids exist again -- cannot restore.", "id_in_use")
+    for table, col_key in (("artists", "artist_id"), ("albums", "album_id"), ("songs", "song_id")):
+        refs = sorted({int(r[col_key]) for r in scrobble_rows if r.get(col_key) is not None})
+        if refs:
+            rmarks = ",".join("?" * len(refs))
+            found = conn.execute(f"SELECT count(*) FROM {table} WHERE id IN ({rmarks})", refs).fetchone()[0]
+            if found != len(refs):
+                raise MergeError("A referenced artist, album or song was merged away since -- undo that merge first.", "gone")
+    cols = list(scrobble_rows[0])
+    conn.executemany(
+        f"INSERT INTO scrobbles ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        [[r[c] for c in cols] for r in scrobble_rows],
+    )
+    if d.get("scrobble_releases") and _has_table(conn, "scrobble_releases"):
+        conn.executemany("INSERT OR IGNORE INTO scrobble_releases (scrobble_id, release_mbid) VALUES (?, ?)", d["scrobble_releases"])
+    if d.get("scrobble_tracks") and _has_table(conn, "scrobble_tracks"):
+        conn.executemany("INSERT OR IGNORE INTO scrobble_tracks (scrobble_id, lastfm_mbid) VALUES (?, ?)", d["scrobble_tracks"])
+
+
+def _backup_rows(conn, sql: str, params) -> dict:
+    cur = conn.execute(sql, params)
+    cols = [d[0] for d in cur.description]
+    return {"cols": cols, "rows": [list(r) for r in cur.fetchall()]}
+
+
+def _restore_rows(conn, table: str, bundle: dict | None, ignore: bool = False) -> None:
+    if not bundle or not bundle.get("rows") or not _has_table(conn, table):
+        return
+    cols = bundle["cols"]
+    verb = "INSERT OR IGNORE INTO" if ignore else "INSERT INTO"
+    conn.executemany(
+        f"{verb} {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        bundle["rows"],
+    )
+
+
+def delete_orphan_songs(conn, song_ids: list[int], reason: str = "remove orphan songs") -> dict:
+    """Remove songs with zero scrobbles, setlist_songs, and track_links, journaled for undo."""
+    ids = sorted({int(i) for i in song_ids})
+    if not ids:
+        raise MergeError("no songs specified")
+    marks = ",".join("?" * len(ids))
+    song_bundle = _backup_rows(conn, f"SELECT * FROM songs WHERE id IN ({marks}) ORDER BY id", ids)
+    if len(song_bundle["rows"]) != len(ids):
+        raise MergeError("one or more songs no longer exist", "not_found")
+    for table in ("scrobbles", "setlist_songs", "track_links"):
+        if _has_table(conn, table) and conn.execute(f"SELECT 1 FROM {table} WHERE song_id IN ({marks}) LIMIT 1", ids).fetchone():
+            raise MergeError(f"one or more selected songs now have {table} references", "not_orphan")
+    payload = {
+        "songs": song_bundle,
+        "alias_overrides": _backup_rows(conn, f"SELECT * FROM alias_overrides WHERE canonical_type = 'song' AND canonical_id IN ({marks})", ids),
+        "review_marks": _backup_rows(conn, f"SELECT * FROM review_marks WHERE entity_type = 'song' AND entity_id IN ({marks})", ids),
+        "song_tracks": _backup_rows(conn, f"SELECT * FROM song_tracks WHERE song_id IN ({marks})", ids) if _has_table(conn, "song_tracks") else None,
+        "suggestions": _backup_rows(conn, f"SELECT * FROM suggestions WHERE entity_type = 'song' AND entity_id IN ({marks})", ids),
+    }
+    conn.execute(f"DELETE FROM alias_overrides WHERE canonical_type = 'song' AND canonical_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM review_marks WHERE entity_type = 'song' AND entity_id IN ({marks})", ids)
+    if _has_table(conn, "song_tracks"):
+        conn.execute(f"DELETE FROM song_tracks WHERE song_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM suggestions WHERE entity_type = 'song' AND entity_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM songs WHERE id IN ({marks})", ids)
+    n = len(ids)
+    edit_id = conn.execute(
+        "INSERT INTO edit_log (entity_type, entity_id, entity_name, changes_json, reason) VALUES ('song', ?, ?, ?, ?)",
+        (ids[0], f"{n} orphan song{'' if n == 1 else 's'}", json.dumps({"_deleteSongs": payload}), reason),
+    ).lastrowid
+    return {"editId": edit_id, "deleted": n}
+
+
+def _undo_delete_songs(conn, d: dict) -> None:
+    song_bundle = d.get("songs") or {}
+    rows = song_bundle.get("rows") or []
+    if not rows:
+        return
+    cols = song_bundle["cols"]
+    id_idx = cols.index("id")
+    ids = [int(r[id_idx]) for r in rows]
+    marks = ",".join("?" * len(ids))
+    if conn.execute(f"SELECT 1 FROM songs WHERE id IN ({marks}) LIMIT 1", ids).fetchone():
+        raise MergeError("One or more of those song ids exist again -- cannot restore.", "id_in_use")
+    for table, col_name in (("artists", "artist_id"), ("albums", "album_id")):
+        if col_name in cols:
+            idx = cols.index(col_name)
+            refs = sorted({int(r[idx]) for r in rows if r[idx] is not None})
+            if refs:
+                rmarks = ",".join("?" * len(refs))
+                if conn.execute(f"SELECT count(*) FROM {table} WHERE id IN ({rmarks})", refs).fetchone()[0] != len(refs):
+                    raise MergeError("A referenced artist or album was merged away since -- undo that merge first.", "gone")
+    _restore_rows(conn, "songs", song_bundle)
+    _restore_rows(conn, "alias_overrides", d.get("alias_overrides"), ignore=True)
+    _restore_rows(conn, "review_marks", d.get("review_marks"), ignore=True)
+    _restore_rows(conn, "song_tracks", d.get("song_tracks"), ignore=True)
+    _restore_rows(conn, "suggestions", d.get("suggestions"), ignore=True)
+
+
+def delete_orphan_albums(conn, album_ids: list[int], reason: str = "remove orphan albums") -> dict:
+    """Remove albums with zero songs, scrobbles, vinyl_holdings, and album_parts, journaled for undo."""
+    ids = sorted({int(i) for i in album_ids})
+    if not ids:
+        raise MergeError("no albums specified")
+    marks = ",".join("?" * len(ids))
+    album_bundle = _backup_rows(conn, f"SELECT * FROM albums WHERE id IN ({marks}) ORDER BY id", ids)
+    if len(album_bundle["rows"]) != len(ids):
+        raise MergeError("one or more albums no longer exist", "not_found")
+    for table in ("songs", "scrobbles", "vinyl_holdings"):
+        if conn.execute(f"SELECT 1 FROM {table} WHERE album_id IN ({marks}) LIMIT 1", ids).fetchone():
+            raise MergeError(f"one or more selected albums now have {table} references", "not_orphan")
+    if _has_table(conn, "album_parts") and conn.execute(
+        f"SELECT 1 FROM album_parts WHERE album_id IN ({marks}) OR part_album_id IN ({marks}) LIMIT 1", ids + ids
+    ).fetchone():
+        raise MergeError("one or more selected albums belong to an album set", "not_orphan")
+    payload = {
+        "albums": album_bundle,
+        "album_artists": _backup_rows(conn, f"SELECT * FROM album_artists WHERE album_id IN ({marks})", ids),
+        "album_genres": _backup_rows(conn, f"SELECT * FROM album_genres WHERE album_id IN ({marks})", ids) if _has_table(conn, "album_genres") else None,
+        "genre_hidden": _backup_rows(conn, f"SELECT * FROM genre_hidden WHERE album_id IN ({marks})", ids) if _has_table(conn, "genre_hidden") else None,
+        "album_releases": _backup_rows(conn, f"SELECT * FROM album_releases WHERE album_id IN ({marks})", ids) if _has_table(conn, "album_releases") else None,
+        "album_tracklists": _backup_rows(conn, f"SELECT * FROM album_tracklists WHERE album_id IN ({marks})", ids) if _has_table(conn, "album_tracklists") else None,
+        "album_tracklist_sources": _backup_rows(conn, f"SELECT * FROM album_tracklist_sources WHERE album_id IN ({marks})", ids) if _has_table(conn, "album_tracklist_sources") else None,
+        "track_links": _backup_rows(conn, f"SELECT * FROM track_links WHERE album_id IN ({marks})", ids) if _has_table(conn, "track_links") else None,
+        "track_lengths": _backup_rows(conn, f"SELECT * FROM track_lengths WHERE album_id IN ({marks})", ids) if _has_table(conn, "track_lengths") else None,
+        "alias_overrides": _backup_rows(conn, f"SELECT * FROM alias_overrides WHERE canonical_type = 'album' AND canonical_id IN ({marks})", ids),
+        "review_marks": _backup_rows(conn, f"SELECT * FROM review_marks WHERE entity_type = 'album' AND entity_id IN ({marks})", ids),
+        "suggestions": _backup_rows(conn, f"SELECT * FROM suggestions WHERE entity_type = 'album' AND entity_id IN ({marks})", ids),
+    }
+    for table in ("album_artists", "album_genres", "genre_hidden", "album_releases", "album_tracklists", "album_tracklist_sources", "track_links", "track_lengths"):
+        if _has_table(conn, table):
+            conn.execute(f"DELETE FROM {table} WHERE album_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM alias_overrides WHERE canonical_type = 'album' AND canonical_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM review_marks WHERE entity_type = 'album' AND entity_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM suggestions WHERE entity_type = 'album' AND entity_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM albums WHERE id IN ({marks})", ids)
+    n = len(ids)
+    edit_id = conn.execute(
+        "INSERT INTO edit_log (entity_type, entity_id, entity_name, changes_json, reason) VALUES ('album', ?, ?, ?, ?)",
+        (ids[0], f"{n} orphan album{'' if n == 1 else 's'}", json.dumps({"_deleteAlbums": payload}), reason),
+    ).lastrowid
+    return {"editId": edit_id, "deleted": n}
+
+
+def _undo_delete_albums(conn, d: dict) -> None:
+    album_bundle = d.get("albums") or {}
+    rows = album_bundle.get("rows") or []
+    if not rows:
+        return
+    cols = album_bundle["cols"]
+    ids = [int(r[cols.index("id")]) for r in rows]
+    marks = ",".join("?" * len(ids))
+    if conn.execute(f"SELECT 1 FROM albums WHERE id IN ({marks}) LIMIT 1", ids).fetchone():
+        raise MergeError("One or more of those album ids exist again -- cannot restore.", "id_in_use")
+    if "artist_id" in cols:
+        idx = cols.index("artist_id")
+        refs = sorted({int(r[idx]) for r in rows if r[idx] is not None})
+        if refs and conn.execute(f"SELECT count(*) FROM artists WHERE id IN ({','.join('?' * len(refs))})", refs).fetchone()[0] != len(refs):
+            raise MergeError("A referenced artist was merged away since -- undo that merge first.", "gone")
+    _restore_rows(conn, "albums", album_bundle)
+    for table in ("album_artists", "album_genres", "genre_hidden", "album_releases", "album_tracklists", "album_tracklist_sources", "track_links", "track_lengths"):
+        _restore_rows(conn, table, d.get(table), ignore=True)
+    _restore_rows(conn, "alias_overrides", d.get("alias_overrides"), ignore=True)
+    _restore_rows(conn, "review_marks", d.get("review_marks"), ignore=True)
+    _restore_rows(conn, "suggestions", d.get("suggestions"), ignore=True)
+
+
+def fix_genre_hidden_conflicts(conn, reason: str = "clear genre_hidden conflicts") -> dict:
+    """Delete rows in genre_hidden that also exist in album_genres, journaled for undo."""
+    if not (_has_table(conn, "genre_hidden") and _has_table(conn, "album_genres")):
+        return {"editId": None, "deleted": 0}
+    bundle = _backup_rows(
+        conn,
+        "SELECT gh.* FROM genre_hidden gh JOIN album_genres ag ON ag.album_id = gh.album_id AND ag.genre_id = gh.genre_id",
+        (),
+    )
+    if not bundle["rows"]:
+        return {"editId": None, "deleted": 0}
+    conn.execute(
+        "DELETE FROM genre_hidden WHERE EXISTS (SELECT 1 FROM album_genres ag WHERE ag.album_id = genre_hidden.album_id AND ag.genre_id = genre_hidden.genre_id)"
+    )
+    n = len(bundle["rows"])
+    aid_idx = bundle["cols"].index("album_id")
+    edit_id = conn.execute(
+        "INSERT INTO edit_log (entity_type, entity_id, entity_name, changes_json, reason) VALUES ('album', ?, ?, ?, ?)",
+        (bundle["rows"][0][aid_idx], f"{n} hidden-genre conflict{'' if n == 1 else 's'}", json.dumps({"_fixGenreHidden": bundle}), reason),
+    ).lastrowid
+    return {"editId": edit_id, "deleted": n}
+
+
+def _undo_fix_genre_hidden(conn, d: dict) -> None:
+    _restore_rows(conn, "genre_hidden", d, ignore=True)
+
+
 def _undo_artist_link(conn, d: dict) -> None:
     if d.get("added"):
         link_id = d["added"][0]
@@ -1225,6 +1562,22 @@ def undo_edit(conn, edit_id: int) -> dict:
     if undone_at:
         raise MergeError("This edit was already undone.", "already_undone")
     special = json.loads(changes_json)
+    if "_deleteScrobbles" in special:
+        _undo_delete_scrobbles(conn, special["_deleteScrobbles"])
+        conn.execute("UPDATE edit_log SET undone_at = datetime('now') WHERE id = ?", (edit_id,))
+        return {"editId": edit_id, "entityType": entity_type, "entityId": entity_id, "name": name}
+    if "_deleteSongs" in special:
+        _undo_delete_songs(conn, special["_deleteSongs"])
+        conn.execute("UPDATE edit_log SET undone_at = datetime('now') WHERE id = ?", (edit_id,))
+        return {"editId": edit_id, "entityType": entity_type, "entityId": entity_id, "name": name}
+    if "_deleteAlbums" in special:
+        _undo_delete_albums(conn, special["_deleteAlbums"])
+        conn.execute("UPDATE edit_log SET undone_at = datetime('now') WHERE id = ?", (edit_id,))
+        return {"editId": edit_id, "entityType": entity_type, "entityId": entity_id, "name": name}
+    if "_fixGenreHidden" in special:
+        _undo_fix_genre_hidden(conn, special["_fixGenreHidden"])
+        conn.execute("UPDATE edit_log SET undone_at = datetime('now') WHERE id = ?", (edit_id,))
+        return {"editId": edit_id, "entityType": entity_type, "entityId": entity_id, "name": name}
     if "_genres" in special or "_genreRule" in special:
         import genres as genre_tags
         if "_genres" in special:

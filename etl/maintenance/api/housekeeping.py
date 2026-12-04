@@ -9,7 +9,7 @@ backups, refresh backups) listed with their sizes, deleted only when ticked. Opt
 import time
 
 from api import general
-from api.core import ApiError, route
+from api.core import ApiError, route, write_tx
 from common import DB_PATH
 
 FOLDERS = {
@@ -92,3 +92,49 @@ def delete(req):
         freed += f["bytes"]
         target.unlink()
     return {"deleted": len(paths), "bytes": freed}
+
+
+def dedupe_staging(conn) -> dict[str, int]:
+    """Remove exact byte-for-byte duplicate raw_json rows in Discogs and Setlist.fm staging tables,
+    retaining MAX(id) for each distinct snapshot."""
+    removed = {}
+    for table in ("staging_discogs_rows", "staging_setlistfm_rows"):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+            removed[table] = 0
+            continue
+        cur = conn.execute(
+            f"DELETE FROM {table} WHERE id NOT IN (SELECT MAX(id) FROM {table} GROUP BY raw_json)"
+        )
+        removed[table] = cur.rowcount
+    return removed
+
+
+@route("POST", "/api/housekeeping/dedupe-staging", mutating=True)
+def dedupe_staging_route(req):
+    with write_tx() as c:
+        removed = dedupe_staging(c)
+    return {"removed": removed, "total": sum(removed.values())}
+
+
+@route("POST", "/api/housekeeping/set-aside-orphan-covers", mutating=True)
+def set_aside_orphan_covers(req):
+    """Move orphan .jpg files in data/covers/ into .removed/ (recoverable, never deleted)."""
+    import covers
+    import integrity
+    from api.core import read_conn
+    with read_conn() as c:
+        orphans = integrity._orphan_cover_files(c)
+    covers.REMOVED_DIR.mkdir(parents=True, exist_ok=True)
+    moved, total_bytes, names = 0, 0, []
+    for src in orphans:
+        if not src.is_file():
+            continue
+        sz = src.stat().st_size
+        dst = covers.REMOVED_DIR / src.name
+        if dst.exists():
+            dst = covers.REMOVED_DIR / f"{src.stem}-{int(time.time())}{src.suffix}"
+        src.replace(dst)
+        moved += 1
+        total_bytes += sz
+        names.append(src.name)
+    return {"moved": moved, "bytes": total_bytes, "files": names}

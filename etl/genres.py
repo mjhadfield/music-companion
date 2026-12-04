@@ -273,9 +273,15 @@ def undo_genre_edit(conn: sqlite3.Connection, j: dict) -> None:
         conn.execute("INSERT OR IGNORE INTO genre_hidden (album_id, genre_id) VALUES (?, ?)", (aid, gid))
 
 
+def _has_artist_mb_genres(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'artist_mb_genres'"
+    ).fetchone() is not None
+
+
 def set_rule(conn: sqlite3.Connection, gid: int, action: str, target: int | None = None) -> int:
-    """Hide a genre everywhere, or merge it into `target` -- applied to every album now, and to
-    every refresh from now on. Journaled; -> edit_log id."""
+    """Hide a genre everywhere, or merge it into `target` -- applied to every album now (and any
+    artist-level MusicBrainz fallback genres), and to every refresh from now on. Journaled; -> edit_log id."""
     name = conn.execute("SELECT name FROM genres WHERE id = ?", (gid,)).fetchone()
     if not name:
         raise ValueError("genre not found")
@@ -283,7 +289,7 @@ def set_rule(conn: sqlite3.Connection, gid: int, action: str, target: int | None
         raise ValueError("merge needs a different, visible target genre")
     before_rule = conn.execute("SELECT action, target_genre_id FROM genre_rules WHERE genre_id = ?", (gid,)).fetchone()
     rows = [list(r) for r in conn.execute("SELECT album_id, source, votes FROM album_genres WHERE genre_id = ?", (gid,))]
-    target_rows = [r[0] for r in conn.execute("SELECT album_id FROM album_genres WHERE genre_id = ?", (target,))] if target else []
+    target_rows = {r[0] for r in conn.execute("SELECT album_id FROM album_genres WHERE genre_id = ?", (target,))} if target else set()
     conn.execute("INSERT INTO genre_rules (genre_id, action, target_genre_id) VALUES (?, ?, ?) "
                  "ON CONFLICT (genre_id) DO UPDATE SET action = excluded.action, target_genre_id = excluded.target_genre_id",
                  (gid, action, target if action == "merge" else None))
@@ -294,8 +300,19 @@ def set_rule(conn: sqlite3.Connection, gid: int, action: str, target: int | None
             if album_id not in target_rows:
                 conn.execute("INSERT INTO album_genres (album_id, genre_id, source, votes) VALUES (?, ?, ?, ?)", (album_id, target, source, votes))
                 added_to_target.append(album_id)
+    artist_rows, artist_added = [], []
+    if _has_artist_mb_genres(conn):
+        artist_rows = [list(r) for r in conn.execute("SELECT artist_id, votes, fetched_at FROM artist_mb_genres WHERE genre_id = ?", (gid,))]
+        target_artists = {r[0] for r in conn.execute("SELECT artist_id FROM artist_mb_genres WHERE genre_id = ?", (target,))} if target else set()
+        conn.execute("DELETE FROM artist_mb_genres WHERE genre_id = ?", (gid,))
+        if action == "merge":
+            for artist_id, votes, fetched_at in artist_rows:
+                if artist_id not in target_artists:
+                    conn.execute("INSERT INTO artist_mb_genres (artist_id, genre_id, votes, fetched_at) VALUES (?, ?, ?, ?)",
+                                 (artist_id, target, votes, fetched_at))
+                    artist_added.append(artist_id)
     j = {"genreId": gid, "action": action, "target": target, "beforeRule": list(before_rule) if before_rule else None,
-         "rows": rows, "addedToTarget": added_to_target}
+         "rows": rows, "addedToTarget": added_to_target, "artistRows": artist_rows, "artistAddedToTarget": artist_added}
     return conn.execute("INSERT INTO edit_log (entity_type, entity_id, entity_name, changes_json, reason) VALUES ('album', 0, ?, ?, ?)",
                         (name[0], json.dumps({"_genreRule": j}), f"genre {action}")).lastrowid
 
@@ -319,7 +336,16 @@ def undo_genre_rule(conn: sqlite3.Connection, j: dict) -> None:
         conn.execute("DELETE FROM album_genres WHERE album_id = ? AND genre_id = ?", (album_id, target))
     for album_id, source, votes in j["rows"]:
         conn.execute("INSERT OR IGNORE INTO album_genres (album_id, genre_id, source, votes) VALUES (?, ?, ?, ?)", (album_id, gid, source, votes))
+    if _has_artist_mb_genres(conn):
+        for artist_id in j.get("artistAddedToTarget") or []:
+            conn.execute("DELETE FROM artist_mb_genres WHERE artist_id = ? AND genre_id = ?", (artist_id, target))
+        for artist_id, votes, fetched_at in j.get("artistRows") or []:
+            if conn.execute("SELECT 1 FROM artists WHERE id = ?", (artist_id,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO artist_mb_genres (artist_id, genre_id, votes, fetched_at) VALUES (?, ?, ?, ?)",
+                             (artist_id, gid, votes, fetched_at))
     if j["beforeRule"]:
-        conn.execute("UPDATE genre_rules SET action = ?, target_genre_id = ? WHERE genre_id = ?", (*j["beforeRule"], gid))
+        conn.execute("INSERT INTO genre_rules (genre_id, action, target_genre_id) VALUES (?, ?, ?) "
+                     "ON CONFLICT (genre_id) DO UPDATE SET action = excluded.action, target_genre_id = excluded.target_genre_id",
+                     (gid, *j["beforeRule"]))
     else:
         conn.execute("DELETE FROM genre_rules WHERE genre_id = ?", (gid,))

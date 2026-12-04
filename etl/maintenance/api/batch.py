@@ -46,6 +46,10 @@ Action types (all ids are ints):
   moveSingleTracks {singleId, albumId}  a single with B-sides (singles.py kind "tracks"): only the tracks the
                                         album has move there (songs merged into their twins, plays moved); the
                                         single keeps the rest
+  deleteScrobbles  {scrobbleIds[]}      remove reviewed duplicate scrobbles (journaled for full undo)
+  deleteOrphanSongs {songIds[]}         remove unreferenced orphan songs (journaled for undo)
+  deleteOrphanAlbums {albumIds[]}       remove unreferenced orphan albums (journaled for undo)
+  fixGenreHiddenConflicts {}            clear rows present in both genre_hidden and album_genres
 """
 import json
 import re
@@ -188,7 +192,8 @@ def run_action(c, it: dict) -> tuple[list[dict], dict]:
     if t == "foldSingle":
         single_id, album_id = _int(it, "singleId"), _int(it, "albumId")
         # re-checked against the data as it is now (an earlier action in this batch may have changed it)
-        found = singles.find_singles(c, album_ids=[single_id])
+        owner = c.execute("SELECT artist_id FROM albums WHERE id = ?", (single_id,)).fetchone()
+        found = singles.find_singles(c, artist_ids=[owner[0]], album_ids=[single_id]) if owner else []
         if not found or found[0]["target"]["albumId"] != album_id or found[0]["kind"] != "fold":
             raise ApiError("foldSingle: that no longer looks like a single from that album -- reload and check it again", 409)
         handles, moved = [], {}
@@ -207,7 +212,8 @@ def run_action(c, it: dict) -> tuple[list[dict], dict]:
         return handles, {"text": f'Fold the single "{r["absorbedTitle"]}" into "{r["canonicalTitle"]}"', "rowsMoved": moved}
     if t == "moveSingleTracks":
         single_id, album_id = _int(it, "singleId"), _int(it, "albumId")
-        found = singles.find_singles(c, album_ids=[single_id])
+        owner = c.execute("SELECT artist_id FROM albums WHERE id = ?", (single_id,)).fetchone()
+        found = singles.find_singles(c, artist_ids=[owner[0]], album_ids=[single_id]) if owner else []
         if not found or found[0]["target"]["albumId"] != album_id or found[0]["kind"] != "tracks":
             raise ApiError("moveSingleTracks: that no longer looks like a single with tracks from that album -- reload and check it again", 409)
         handles, moved, songs = [], {}, set()
@@ -307,6 +313,30 @@ def run_action(c, it: dict) -> tuple[list[dict], dict]:
             raise ApiError(f"rejectSuggestion: already {row[0]}", 409)
         c.execute("UPDATE suggestions SET status = 'rejected', decided_at = datetime('now') WHERE id = ?", (sid,))
         return [{"kind": "suggestion", "id": sid, "prev": "pending", "others": []}], {"text": "Reject suggestion"}
+    if t == "deleteScrobbles":
+        r = merge.delete_scrobbles(c, _ints(it, "scrobbleIds"), it.get("reason") or "remove duplicate scrobbles")
+        return [{"kind": "edit", "id": r["editId"]}], {
+            "text": f"Remove {r['deleted']} duplicate scrobble{'' if r['deleted'] == 1 else 's'}",
+            "rowsMoved": {"scrobbles": r["deleted"]},
+        }
+    if t == "deleteOrphanSongs":
+        r = merge.delete_orphan_songs(c, _ints(it, "songIds"), it.get("reason") or "remove orphan songs")
+        return [{"kind": "edit", "id": r["editId"]}], {
+            "text": f"Remove {r['deleted']} orphan song{'' if r['deleted'] == 1 else 's'}",
+            "rowsMoved": {"songs": r["deleted"]},
+        }
+    if t == "deleteOrphanAlbums":
+        r = merge.delete_orphan_albums(c, _ints(it, "albumIds"), it.get("reason") or "remove orphan albums")
+        return [{"kind": "edit", "id": r["editId"]}], {
+            "text": f"Remove {r['deleted']} orphan album{'' if r['deleted'] == 1 else 's'}",
+            "rowsMoved": {"albums": r["deleted"]},
+        }
+    if t == "fixGenreHiddenConflicts":
+        r = merge.fix_genre_hidden_conflicts(c, it.get("reason") or "clear genre_hidden conflicts")
+        return ([{"kind": "edit", "id": r["editId"]}] if r["editId"] else []), {
+            "text": f"Clear {r['deleted']} hidden-genre conflict{'' if r['deleted'] == 1 else 's'}",
+            "rowsMoved": {"genre_hidden": r["deleted"]},
+        }
     if t == "splitSong":
         raw = it.get("rawTitles")
         if not isinstance(raw, list) or not raw:
@@ -340,7 +370,19 @@ def run_action(c, it: dict) -> tuple[list[dict], dict]:
         if not row:
             raise ApiError("removeAlias: alias not found", 404)
         table = {"artist": "artists", "album": "albums", "song": "songs"}[row[3]]
-        if c.execute(f"SELECT 1 FROM {table} WHERE id = ?", (row[4],)).fetchone():
+        key = row[2]
+        missing_target = not c.execute(f"SELECT 1 FROM {table} WHERE id = ?", (row[4],)).fetchone()
+        missing_key_artist = False
+        if row[3] in ("album", "song") and isinstance(key, str):
+            aid_part = None
+            if key.startswith("cover:") and key.count(":") >= 2:
+                head = key.split(":", 2)[1]
+                aid_part = int(head) if head.isdigit() else None
+            elif ":" in key and key.split(":", 1)[0].isdigit():
+                aid_part = int(key.split(":", 1)[0])
+            if aid_part is not None:
+                missing_key_artist = not c.execute("SELECT 1 FROM artists WHERE id = ?", (aid_part,)).fetchone()
+        if not (missing_target or missing_key_artist):
             raise ApiError("removeAlias: that alias still points at a real row -- only dangling ones can be removed here", 409)
         c.execute("DELETE FROM alias_overrides WHERE id = ?", (alias_id,))
         return [{"kind": "alias", "row": list(row)}], {"text": f'Remove dangling alias "{row[2]}"'}
@@ -365,8 +407,11 @@ def undo_handle(c, h: dict) -> None:
     elif k == "edit":
         merge.undo_edit(c, int(h["id"]))
     elif k == "tracklist":                                             # put back exactly what was there
-        c.execute("DELETE FROM album_tracklists WHERE album_id = ?", (int(h["albumId"]),))
-        c.execute("DELETE FROM album_tracklist_sources WHERE album_id = ?", (int(h["albumId"]),))
+        aid = int(h["albumId"])
+        if not c.execute("SELECT 1 FROM albums WHERE id = ?", (aid,)).fetchone():
+            raise merge.MergeError("That album has been merged away since -- undo that merge first.", "gone")
+        c.execute("DELETE FROM album_tracklists WHERE album_id = ?", (aid,))
+        c.execute("DELETE FROM album_tracklist_sources WHERE album_id = ?", (aid,))
         c.executemany("INSERT INTO album_tracklists (album_id, position, number, disc, title, recording_mbid, length_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", h["rows"])
         if h.get("source"):
             c.execute("INSERT INTO album_tracklist_sources (album_id, source, release_mbid, release_title, release_date, country, format, fetched_at) "
@@ -390,7 +435,7 @@ def undo_handle(c, h: dict) -> None:
         import genre_fill
         genre_fill.undo_artist_rows(c, h)
     elif k == "alias":
-        c.execute("INSERT INTO alias_overrides (id, source, source_key, canonical_type, canonical_id, note) VALUES (?, ?, ?, ?, ?, ?)", h["row"])
+        c.execute("INSERT OR IGNORE INTO alias_overrides (id, source, source_key, canonical_type, canonical_id, note) VALUES (?, ?, ?, ?, ?, ?)", h["row"])
     else:
         raise ApiError(f"unknown undo handle {k!r}")
 

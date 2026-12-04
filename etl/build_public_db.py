@@ -42,7 +42,6 @@ PUBLIC_TABLES = [
     "setlists",
     "setlist_songs",
     "notes",
-    "alias_overrides",
     "genres",
     "album_genres",
     "artist_mb_genres",
@@ -57,8 +56,48 @@ PUBLIC_VIEWS = [
     "artist_genres",
 ]
 
+# Columns kept in data/music.sqlite for maintenance/reproducibility that the public
+# browser UI never reads -- omitting them cuts the shipped download roughly in third.
+PUBLIC_COLUMN_EXCLUDES: dict[str, set[str]] = {
+    "artist_about": {"original_text", "edited", "changed_upstream", "fetched_at", "updated_at"},
+    "scrobbles": {"raw_artist_text", "raw_track_text", "raw_album_text", "created_at"},
+}
 
-def public_schema_statements() -> list[str]:
+# Composite indexes tailored to the public site's hot queries (min/max played_at
+# and window range scans scoped by song, artist, or album).
+PUBLIC_INDEX_OVERRIDES: dict[str, str] = {
+    "idx_scrobbles_song": "CREATE INDEX IF NOT EXISTS idx_scrobbles_song ON scrobbles(song_id, played_at)",
+    "idx_scrobbles_artist": "CREATE INDEX IF NOT EXISTS idx_scrobbles_artist ON scrobbles(artist_id, played_at)",
+    "idx_scrobbles_album": "CREATE INDEX IF NOT EXISTS idx_scrobbles_album ON scrobbles(album_id, played_at)",
+}
+
+
+def _strip_excluded_columns(table: str, create_stmt: str) -> str:
+    excludes = PUBLIC_COLUMN_EXCLUDES.get(table)
+    if not excludes:
+        return create_stmt
+    open_idx = create_stmt.find("(")
+    close_idx = create_stmt.rfind(")")
+    if open_idx == -1 or close_idx == -1 or close_idx <= open_idx:
+        return create_stmt
+    head = create_stmt[: open_idx + 1]
+    body = create_stmt[open_idx + 1 : close_idx]
+    tail = create_stmt[close_idx:]
+    kept_lines = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        col_token = stripped.split()[0].strip('"`[]')
+        if col_token in excludes:
+            continue
+        kept_lines.append(line)
+    if kept_lines and kept_lines[-1].rstrip().endswith(","):
+        kept_lines[-1] = kept_lines[-1].rstrip()[:-1]
+    return head + "\n" + "\n".join(kept_lines) + "\n" + tail
+
+
+def public_schema_parts() -> tuple[list[str], list[str], list[str]]:
     full_schema = SCHEMA_PATH.read_text()
     # Strip "--" line comments before splitting on ";" -- some of them
     # (e.g. the album_artists FK comment) contain semicolons of their own,
@@ -66,7 +105,7 @@ def public_schema_statements() -> list[str]:
     # in half.
     without_comments = re.sub(r"--[^\n]*", "", full_schema)
     statements = [s.strip() for s in without_comments.split(";") if s.strip()]
-    keep = []
+    tables, indexes, views = [], [], []
     for stmt in statements:
         match = re.search(r"CREATE (TABLE|INDEX|VIEW) IF NOT EXISTS (\S+)", stmt)
         if not match:
@@ -74,34 +113,65 @@ def public_schema_statements() -> list[str]:
         kind, name = match.groups()
         if kind == "TABLE":
             if name in PUBLIC_TABLES:
-                keep.append(stmt)
+                tables.append(_strip_excluded_columns(name, stmt))
         elif kind == "VIEW":
             if name in PUBLIC_VIEWS:
-                keep.append(stmt)
+                views.append(stmt)
         else:  # INDEX -- check what table it's ON, not the index's own name
             on_match = re.search(r"\bON\s+(\w+)", stmt)
             if on_match and on_match.group(1) in PUBLIC_TABLES:
-                keep.append(stmt)
-    return keep
+                indexes.append(PUBLIC_INDEX_OVERRIDES.get(name, stmt))
+    return tables, indexes, views
 
 
-def sync_covers() -> int:
-    """Copy any cover art fetched since the last build into the public, actually-served
-    directory -- covers become live on the site only when a build happens, same as every other
-    row change (nothing to VACUUM here, they're just files, not database rows)."""
-    if not SOURCE_COVERS.is_dir():
-        return 0
-    PUBLIC_COVERS.mkdir(parents=True, exist_ok=True)
+def public_schema_statements() -> list[str]:
+    tables, indexes, views = public_schema_parts()
+    return tables + indexes + views
+
+
+def _valid_cover_names(public_db: Path) -> set[str]:
+    conn = sqlite3.connect(f"file:{public_db}?mode=ro", uri=True)
+    try:
+        valid = {f"{aid}.jpg" for (aid,) in conn.execute("SELECT id FROM albums WHERE cover_status = 'ok'")}
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(vinyl_holdings)")}
+        if "cover_file" in cols:
+            valid.update(
+                name
+                for (name,) in conn.execute(
+                    "SELECT cover_file FROM vinyl_holdings WHERE cover_file IS NOT NULL AND cover_file != ''"
+                )
+            )
+    finally:
+        conn.close()
+    return valid
+
+
+def sync_covers(
+    public_db: Path = PUBLIC_DB,
+    source_covers: Path = SOURCE_COVERS,
+    public_covers: Path = PUBLIC_COVERS,
+) -> tuple[int, int]:
+    """Copy any active cover art fetched since the last build into the public directory,
+    and prune stale orphan .jpg files in public_covers no longer referenced by the DB."""
+    if not source_covers.is_dir():
+        return 0, 0
+    valid = _valid_cover_names(public_db)
+    public_covers.mkdir(parents=True, exist_ok=True)
     copied = 0
-    for src in SOURCE_COVERS.iterdir():
-        if not src.is_file():
+    for src in source_covers.iterdir():
+        if not src.is_file() or src.name not in valid:
             continue
-        dest = PUBLIC_COVERS / src.name
+        dest = public_covers / src.name
         if dest.exists() and dest.stat().st_mtime >= src.stat().st_mtime:
             continue
         shutil.copy2(src, dest)
         copied += 1
-    return copied
+    pruned = 0
+    for dest in public_covers.iterdir():
+        if dest.is_file() and dest.suffix.lower() == ".jpg" and dest.name not in valid:
+            dest.unlink()
+            pruned += 1
+    return copied, pruned
 
 
 def build(source_db: Path = SOURCE_DB, public_db: Path = PUBLIC_DB, covers: bool = True) -> None:
@@ -117,8 +187,11 @@ def build(source_db: Path = SOURCE_DB, public_db: Path = PUBLIC_DB, covers: bool
     if PUBLIC_DB.exists():
         PUBLIC_DB.unlink()
 
+    tables, indexes, views = public_schema_parts()
     conn = sqlite3.connect(PUBLIC_DB)
-    for stmt in public_schema_statements():
+    conn.execute("PRAGMA synchronous = OFF")
+    conn.execute("PRAGMA journal_mode = MEMORY")
+    for stmt in tables:
         conn.execute(stmt)
 
     conn.execute("ATTACH DATABASE ? AS src", (str(SOURCE_DB),))
@@ -140,7 +213,11 @@ def build(source_db: Path = SOURCE_DB, public_db: Path = PUBLIC_DB, covers: bool
         print(f"  {table}: {cur.rowcount} rows")
     conn.commit()
     conn.execute("DETACH DATABASE src")
-    conn.execute("VACUUM")
+    for stmt in indexes + views:
+        conn.execute(stmt)
+    conn.execute("ANALYZE")
+    conn.commit()
+    conn.execute("PRAGMA journal_mode = DELETE")
     conn.close()
     PUBLIC_DB.replace(final_db)
     PUBLIC_DB = final_db  # noqa: N806
@@ -161,8 +238,8 @@ def build(source_db: Path = SOURCE_DB, public_db: Path = PUBLIC_DB, covers: bool
     print(f"\nBuilt {PUBLIC_DB} -- {total_rows} rows total, {size_mb:.1f} MB")
 
     if covers:
-        covers_copied = sync_covers()
-        print(f"Synced covers/ -- {covers_copied} new/updated file(s)")
+        covers_copied, covers_pruned = sync_covers(final_db)
+        print(f"Synced covers/ -- {covers_copied} new/updated file(s), {covers_pruned} orphan(s) pruned")
 
 
 if __name__ == "__main__":

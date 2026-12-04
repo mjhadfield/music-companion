@@ -92,6 +92,7 @@ function mountTracklists(root) {
       <div class="toolbar"><span><b>Song lengths</b> <span class="meta" data-role="len-status"></span></span>
         <span class="spacer" style="flex:1"></span>
         <label>Next <input type="number" data-role="len-limit" value="2000" min="0" max="20000" style="width:90px" /> from ListenBrainz</label>
+        <button class="small" data-role="len-recheck" hidden></button>
         <button class="primary" data-role="len-start">Fetch lengths</button></div>
       <div data-role="len-sweep"></div>
       <p class="meta" style="margin:8px 0 0">From the tracklists you already have (MusicBrainz and your pressings) for every song, then ListenBrainz recording metadata for the rest (batched 50 per request). New ListenBrainz plays also bring their duration directly. Lets the site show listening time and running times, and mark tracks of 30 seconds or less as “too short to scrobble”. Lengths are information only: nothing is merged or renamed.</p>
@@ -120,10 +121,24 @@ function mountTracklists(root) {
   });
   async function loadLengths() {
     const { ok, data } = await api("/api/songs/length-status");
-    if (!ok || !data.available) { $("len-status").textContent = "· restart the maintenance server to add the length columns"; $("len-start").disabled = true; return; }
+    const rc = $("len-recheck");
+    if (!ok || !data.available) { $("len-status").textContent = "· restart the maintenance server to add the length columns"; $("len-start").disabled = true; if (rc) rc.hidden = true; return; }
     const pct = data.plays ? Math.round(100 * data.playsKnown / data.plays) : 0;
     $("len-status").textContent = `· ${fmtNum(data.known)} of ${fmtNum(data.songs)} songs · ${pct}% of your plays · ${fmtNum(data.toLookUp)} to look up`;
+    if (rc) {
+      rc.hidden = !data.noneWithMbid;
+      rc.textContent = `Re-check ${fmtNum(data.noneWithMbid)} with MBID`;
+      rc.disabled = false;
+    }
   }
+  $("len-recheck")?.addEventListener("click", async () => {
+    const rc = $("len-recheck");
+    rc.disabled = true;
+    const { ok, data } = await api("/api/songs/recheck-none-lengths", {});
+    if (!ok) { toast(esc(data.message), { error: true }); rc.disabled = false; return; }
+    toast(`${plural(data.cleared, "song")} queued back into “Fetch lengths”`);
+    loadLengths();
+  });
   $("len-start").addEventListener("click", async (e) => {
     e.target.disabled = true;
     await runSweep($("len-sweep"), "song-lengths", Math.max(0, parseInt($("len-limit").value, 10) || 0));
@@ -295,6 +310,91 @@ function mountWrongAlbums(root) {
     keys = mountReviewKeys(root.querySelector("[data-role='list']"));
     wireWrongAlbum(root, load, keys);
   }
+  document.addEventListener("mc:undone", () => { if (root.offsetParent !== null) load(); });
+  return { load };
+}
+
+// -- Reviewed duplicate scrobbles --------------------------------------------------------------
+function mountDupScrobbles(root, { basket, setCount }) {
+  let minDelta = 0, maxDelta = 5, q = "", offset = 0, loaded = [];
+
+  async function load(more = false) {
+    if (!more) {
+      offset = 0;
+      loaded = [];
+      root.innerHTML = `<div class="empty">Scanning for near-simultaneous plays…</div>`;
+    }
+    const qs = new URLSearchParams({ minDelta, maxDelta, limit: 150, offset, ...(q ? { q } : {}) });
+    const { ok, data } = await api(`/api/songs/duplicate-scrobbles?${qs}`);
+    if (!ok) { root.innerHTML = `<div class="status-line error">${esc(data.message)}</div>`; return; }
+    setCount?.(data.within5 || null);
+    loaded = more ? loaded.concat(data.items) : data.items;
+    paint(data);
+  }
+
+  function paint(data) {
+    root.innerHTML = `
+      <p class="sec-note" style="margin-top:0">Plays of the same song within seconds of each other (often dual-scrobbling glitches from 2018–19). Nothing is ever pre-ticked or removed without your review: tick the duplicate plays to remove, queue them, and check the dry run first.</p>
+      <div class="toolbar" style="margin-bottom:10px">
+        <div class="chips">
+          <button class="chip filter-chip" data-win="5" aria-pressed="${maxDelta === 5}">Within 5 seconds <span class="meta">${fmtNum(data.within5)}</span></button>
+          <button class="chip filter-chip" data-win="30" aria-pressed="${minDelta === 6}">6–30 seconds <span class="meta">${fmtNum(data.within30)}</span></button>
+        </div>
+        <input type="search" data-role="q" placeholder="Filter artist or song…" value="${esc(q)}" style="min-width:200px" />
+        <span class="spacer" style="flex:1"></span>
+        <button class="small" data-role="tick-all"${loaded.length ? "" : " disabled"}>Tick visible (${fmtNum(loaded.length)})</button>
+        <button class="small" data-role="untick-all" disabled>Untick all</button>
+        <button class="small good" data-role="queue" disabled>Queue ticked (0)</button>
+      </div>
+      ${loaded.length ? `<div class="table-scroll"><table class="data">
+        <thead><tr><th></th><th>Delta</th><th>Song &amp; artist</th><th>Keep (earlier play)</th><th>Duplicate to remove (later play)</th></tr></thead>
+        <tbody>
+          ${loaded.map((r) => `<tr>
+            <td><input type="checkbox" data-dup="${r.dup.id}" aria-label="Remove scrobble ${r.dup.id}" /></td>
+            <td class="mono meta nowrap">${r.deltaSeconds}s</td>
+            <td><b>${esc(r.songTitle)}</b><div class="meta"><a href="/workbench.html?id=${r.artistId}">${esc(r.artistName)}</a></div></td>
+            <td><div class="mono">${esc(r.keep.playedAt)}</div><div class="meta">${esc(r.keep.source)} · ${esc(r.keep.rawArtist)} — ${esc(r.keep.rawTrack)}${r.keep.rawAlbum ? ` · <i>${esc(r.keep.rawAlbum)}</i>` : ""}</div></td>
+            <td><div class="mono">${esc(r.dup.playedAt)}</div><div class="meta">${esc(r.dup.source)} · ${esc(r.dup.rawArtist)} — ${esc(r.dup.rawTrack)}${r.dup.rawAlbum ? ` · <i>${esc(r.dup.rawAlbum)}</i>` : ""}</div></td>
+          </tr>`).join("")}
+        </tbody>
+      </table></div>` : `<div class="empty">No duplicate scrobbles in this window${q ? ` matching “${esc(q)}”` : ""}.</div>`}
+      ${loaded.length < data.total ? `<div style="text-align:center; padding:12px"><button class="small" data-role="more">Show more <span class="meta">${fmtNum(loaded.length)} of ${fmtNum(data.total)}</span></button></div>` : ""}`;
+
+    const boxes = () => [...root.querySelectorAll("input[data-dup]")];
+    const sync = () => {
+      const checked = boxes().filter((b) => b.checked);
+      root.querySelector("[data-role='untick-all']").disabled = !checked.length;
+      const qBtn = root.querySelector("[data-role='queue']");
+      qBtn.disabled = !checked.length;
+      qBtn.textContent = `Queue ticked (${fmtNum(checked.length)})`;
+    };
+    root.querySelectorAll("[data-win]").forEach((b) => b.addEventListener("click", () => {
+      if (b.dataset.win === "5") { minDelta = 0; maxDelta = 5; } else { minDelta = 6; maxDelta = 30; }
+      load();
+    }));
+    let qTimer = null;
+    root.querySelector("[data-role='q']").addEventListener("input", (e) => {
+      clearTimeout(qTimer);
+      q = e.target.value.trim();
+      qTimer = setTimeout(() => load(), 200);
+    });
+    root.querySelector("[data-role='tick-all']").addEventListener("click", () => { boxes().forEach((b) => { b.checked = true; }); sync(); });
+    root.querySelector("[data-role='untick-all']").addEventListener("click", () => { boxes().forEach((b) => { b.checked = false; }); sync(); });
+    root.addEventListener("change", (e) => { if (e.target.dataset.dup) sync(); });
+    root.querySelector("[data-role='queue']").addEventListener("click", () => {
+      const ids = boxes().filter((b) => b.checked).map((b) => +b.dataset.dup);
+      if (!ids.length) return;
+      basket.add(
+        `ds:${minDelta}-${maxDelta}:${ids[0]}:${ids.length}`,
+        { type: "deleteScrobbles", scrobbleIds: ids, reason: `remove ${ids.length} duplicate scrobble(s) (${minDelta}-${maxDelta}s)` },
+        `Remove ${plural(ids.length, "duplicate scrobble")} (${minDelta}–${maxDelta}s window)`,
+      );
+      toast(`${plural(ids.length, "scrobble")} queued — Review & apply checks before removing`);
+    });
+    root.querySelector("[data-role='more']")?.addEventListener("click", () => { offset += 150; load(true); });
+  }
+
+  document.addEventListener("mc:changed", () => { if (root.offsetParent !== null) load(); });
   document.addEventListener("mc:undone", () => { if (root.offsetParent !== null) load(); });
   return { load };
 }

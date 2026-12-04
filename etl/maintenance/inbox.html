@@ -127,8 +127,8 @@ const creditFix = (it) => it.kind === "suspect" && it.detail.reason === "release
   && (it.detail.releaseGroup?.artistMbids || []).length === 1 ? it.detail.releaseGroup.artistMbids[0] : null;
 const hintId = (type, h) => h[{ artist: "artistId", album: "albumId", song: "songId" }[type]];
 
-const SRC_NAME = { listenbrainz: "ListenBrainz", lastfm: "Last.fm", setlistfm: "setlist.fm", discogs: "Discogs" };
-const srcNames = (it) => [...new Set((it.sources || [it.source]).map((s) => SRC_NAME[s] || "ListenBrainz"))].join(" and ");
+const SRC_NAME = { listenbrainz: "ListenBrainz", lastfm: "Last.fm", setlistfm: "setlist.fm", discogs: "Discogs", "discogs-api": "Discogs", covers: "Cover Art Archive" };
+const srcNames = (it) => [...new Set((it.sources || [it.source]).map((s) => SRC_NAME[s] || s || "Import"))].join(" and ");
 const isIdCheck = (it) => it.kind === "suspect" && it.detail.reason === "artist-mbid-differs" && it.entity;
 // Both MusicBrainz artists as MusicBrainz describes them -- the disambiguation usually settles it.
 function idSides(it, yours, theirs) {
@@ -153,7 +153,7 @@ function evidenceHtml(it, ev) {
 }
 
 function body(it) {
-  const d = it.detail, e = it.entity, src = SRC_NAME[it.source] || "ListenBrainz";
+  const d = it.detail, e = it.entity, src = SRC_NAME[it.source] || it.source || "Import";
   const gone = `<span class="meta">(since merged or removed)</span>`;
   switch (it.kind) {
     case "new_artist":
@@ -269,6 +269,7 @@ function itemHtml(it, i) {
         <div class="actions">
           ${it.reviewedAt ? `<span class="meta">reviewed ${fmtDate(it.reviewedAt)}</span>` : `
             ${it.kind === "unresolved_release" && it.detail.why === "not looked up yet" && it.entity ? `<button class="small" data-role="resolve-release" title="Look up this edition on MusicBrainz now (1 request/s, cached)">Look up now</button>` : ""}
+            ${it.kind === "new_holding" ? `<button class="small" data-role="prepare-vinyl" title="Fetch Discogs pressing details, MusicBrainz release info and cover options">Prepare record</button>` : ""}
             ${creditFix(it) ? `<button class="small" data-role="credit-fix" title="The import's artist MBID was wrong: give ${esc(it.artist.name)} the MBID MusicBrainz credits this edition to (undoable)">Use as ${esc(it.artist.name)}’s MBID</button>` : ""}
             ${it.kind === "holding_changed" ? keyBtn("u", "Apply update", "good", 'data-role="apply"') : ""}
             ${isIdCheck(it) ? "" : keyBtn("a", it.kind === "holding_changed" ? "Keep mine" : it.kind.startsWith("new_") ? "Looks right" : it.kind === "holding_missing" ? "Noted" : "Leave as it is", it.kind === "holding_changed" ? "" : "good", 'data-role="accept"')}
@@ -283,6 +284,7 @@ function itemHtml(it, i) {
           ${keyBtn("m", `Keep mine — ${esc(srcNames(it))} is wrong`, "good", `data-role="id-keep" title="Nothing changes. ${esc(srcNames(it))}’s id is remembered as wrong for ${esc(it.entity.name)}, so this stops coming back."`)}
               ${keyBtn("t", `Use ${esc(srcNames(it))}’s — mine is wrong`, "", `data-role="id-switch" title="${esc(it.entity.name)} takes the MusicBrainz id ${esc(srcNames(it))} used (undoable). Your old id is remembered as wrong, so it isn't flagged when a source still sends it."`)}
               ${keyBtn("b", `Both are ${esc(it.entity.name)}`, "", `data-role="alias" title="Two MusicBrainz entries for what is one act to you (a band and its earlier name, a solo name and its band): that id counts as ${esc(it.entity.name)} everywhere, lookups included."`)}</div>` : ""}
+      ${it.kind === "new_holding" && !it.reviewedAt ? `<div class="id-evidence" data-role="prepare-box" hidden></div>` : ""}
       ${hints.length ? `<div class="hints">${hintHead ? `<div class="h-head">${hintHead}${benchLink(it)}</div>` : ""}
         ${hints.map((h, n) => `<div class="candidate"><div>${hintLine(type, h)}${h.why ? ` <span class="meta">— ${esc(HINT_WHY[h.why] || h.why)}</span>` : ""}</div>
           ${mergeable && !it.reviewedAt ? `<span class="actions">${keyBtn(String(n + 1), it.kind.startsWith("new_") ? "Merge, keep this one" : "Merge into this", "", `data-role="merge" data-keep="${hintId(type, h)}" title="The new one's plays move here; this one's name stays"`)}
@@ -301,15 +303,23 @@ function renderList(tab) {
       ${st.reviewed ? "" : `<label class="meta"><input type="checkbox" data-role="all" /> <span data-role="ticked"></span></label>
       <button class="small good" data-role="bulk" title="New items are marked reviewed; a ticked “Changed on Discogs” item gets Discogs’ values applied (use “Keep mine” on the item to keep yours)">Accept ticked</button>`}
       ${pendingLookups.length ? `<button class="small" data-role="resolve-all" title="Look up each uncached edition on MusicBrainz one at a time (~1 a second)">Look up ${pendingLookups.length} pending</button>` : ""}
+      ${tab === "covers" && !st.reviewed ? `<button class="small" data-role="covers-inbox" title="Download up to 40 missing covers into Inbox › Covers (owned vinyl and most played first)">Queue top 40 uncovered</button>` : ""}
       <span class="spacer"></span>
       ${st.storage ? `<span class="meta" title="Albums played fewer than ${st.storage.fullSizePlays} times get the ${st.storage.small}px cover; they're swapped for the ${st.storage.full}px one when they reach ${st.storage.fullSizePlays} plays">Covers on disk: ${fmtNum(st.storage.files)} · ${fmtKB(st.storage.bytes)}${st.storage.pendingFiles ? ` · waiting ${fmtNum(st.storage.pendingFiles)} · ${fmtKB(st.storage.pendingBytes)}` : ""}</span>` : ""}
       <span class="meta">${st.reviewed ? `${fmtNum(st.total)} reviewed` : `${fmtNum(st.total)} to review`}${st.total > st.items.length ? ` · showing the newest ${fmtNum(st.items.length)}` : ""}</span>
       <label class="meta"><input type="checkbox" data-role="show-reviewed" ${st.reviewed ? "checked" : ""} /> show reviewed</label>
     </div>
+    ${tab === "covers" ? `<div data-role="covers-sweep"></div>` : ""}
     <div class="inbox-list${tab === "covers" ? " cover-grid" : ""}">${st.items.length ? st.items.map(itemHtml).join("")
       : `<div class="empty">${st.reviewed ? "Nothing reviewed here yet." : "Nothing to review — every import so far has been checked."}</div>`}</div>`;
   root.querySelector("[data-role='show-reviewed']").addEventListener("change", (e) => { st.reviewed = e.target.checked; load(tab); });
   if (!st.reviewed) wireBulk(tab, root);
+  root.querySelector("[data-role='covers-inbox']")?.addEventListener("click", async (e) => {
+    e.currentTarget.disabled = true;
+    await runSweep(root.querySelector("[data-role='covers-sweep']"), "covers-inbox", 40);
+    await load("covers");
+    refreshCounts();
+  });
   root.querySelector("[data-role='resolve-all']")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -345,9 +355,9 @@ async function fillIdSides(tab) {
   const st = state[tab], items = st.items;
   for (const [i, it] of items.entries()) {
     if (!isIdCheck(it) || it.reviewedAt || (it.yours && it.theirs) || it.evidence) continue;
-    const { ok, data } = await api(`/api/imports/artist-id-evidence?eventId=${it.id}`);
+    const { ok, data } = await api(`/api/imports/artist-id-evidence?eventId=${it.id}&sidesOnly=1`);
     if (st.items !== items) return;   // the list was reloaded meanwhile
-    if (ok) { it.evidence = data; it.yours = data.yours; it.theirs = data.theirs; }
+    if (ok) { it.yours = data.yours; it.theirs = data.theirs; }
     it.lookupFailed = !ok || !data.yours || !data.theirs;
     const sides = document.querySelector(`[data-list="${tab}"] .review-item[data-i="${i}"] [data-role='sides']`);
     if (sides) sides.innerHTML = idSides(it, it.yours, it.theirs);
@@ -453,6 +463,53 @@ function wireItem(tab, el) {
     el.querySelector("[data-role='sides']")?.remove();   // the evidence repeats both sides, now looked up
     box.innerHTML = evidenceHtml(it, data); box.hidden = false;
     btn.firstChild.textContent = "Hide the plays and gigs ";
+  });
+  el.querySelector("[data-role='prepare-vinyl']")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget, box = el.querySelector("[data-role='prepare-box']");
+    if (!box.hidden) { box.hidden = true; btn.textContent = "Prepare record"; return; }
+    btn.disabled = true; btn.textContent = "Preparing…";
+    const { ok, data } = await api("/api/vinyl/prepare", { vinylId: it.entityId });
+    btn.disabled = false; btn.textContent = "Prepare record";
+    if (!ok) { toast(esc(data.message), { error: true, timeout: 9000 }); return; }
+    const bits = [];
+    if (data.pressing) {
+      const p = [data.pressing.country, data.pressing.released, data.pressing.tracks ? `${plural(data.pressing.tracks, "track")}` : "", (data.pressing.styles || []).join(", ")].filter(Boolean);
+      if (p.length) bits.push(`<div><b>Discogs pressing:</b> ${esc(p.join(" · "))}</div>`);
+    }
+    if (data.releaseGroup) bits.push(`<div><b>MusicBrainz album:</b> ${mbLink("release-group", data.albumMbid, data.releaseGroup.title || data.albumTitle)}${data.releaseGroup.firstReleaseDate ? ` <span class="meta">(${esc(data.releaseGroup.firstReleaseDate)})</span>` : ""}</div>`);
+    else if (data.masterGroups?.length) bits.push(`<div><b>MusicBrainz candidates from master:</b> ${data.masterGroups.map((g) => `${mbLink("release-group", g.mbid, g.title || g.mbid)}${g.firstReleaseDate ? ` (${esc(g.firstReleaseDate)})` : ""}`).join(" · ")}</div>`);
+    if (data.discogsError) bits.push(`<div class="ev-why">${esc(data.discogsError)}</div>`);
+    const choices = (data.coverChoices || []).slice(0, 6);
+    const coversHtml = choices.length ? `<div style="display:flex; flex-wrap:wrap; gap:10px; margin-top:8px">${choices.map((c, idx) => `
+      <div style="width:140px; border:1px solid var(--border, #d8d5cf); border-radius:6px; padding:6px; background:var(--panel-bg, #fff)">
+        <img src="${esc(c.thumb || c.url)}" alt="" loading="lazy" style="width:100%; aspect-ratio:1; object-fit:cover; border-radius:4px; background:#f2efe9" />
+        <div class="meta" style="margin:4px 0; font-size:11px">${esc(c.label)}</div>
+        <div style="display:flex; flex-direction:column; gap:4px">
+          ${data.albumId ? `<button class="small" data-role="prep-album-cov" data-ci="${idx}">Album cover</button>` : ""}
+          <button class="small" data-role="prep-copy-cov" data-ci="${idx}">This copy</button>
+        </div>
+      </div>`).join("")}</div>` : `<div class="meta" style="margin-top:6px">No cover candidates found yet.</div>`;
+    box.innerHTML = `${bits.join("") || `<div class="meta">Checked Discogs and MusicBrainz.</div>`}${coversHtml}<div class="meta" style="margin-top:6px"><a href="/vinyl.html#record/${it.entityId}">Open full record editor on Vinyl →</a></div>`;
+    box.hidden = false;
+    btn.textContent = "Hide prepared info";
+    box.querySelectorAll("[data-role='prep-album-cov']").forEach((b) => b.addEventListener("click", async () => {
+      const c = choices[+b.dataset.ci];
+      b.disabled = true;
+      const res = await api("/api/albums/set-cover", { albumId: data.albumId, url: c.url });
+      if (!res.ok) { toast(esc(res.data.message), { error: true }); b.disabled = false; return; }
+      b.textContent = "Saved ✓";
+      toast(`Album cover saved for <b>${esc(data.albumTitle || "")}</b>`, { undo: res.data.undo });
+      notifyChanged();
+    }));
+    box.querySelectorAll("[data-role='prep-copy-cov']").forEach((b) => b.addEventListener("click", async () => {
+      const c = choices[+b.dataset.ci];
+      b.disabled = true;
+      const res = await api("/api/vinyl/copy-cover", { vinylId: data.vinylId, url: c.url });
+      if (!res.ok) { toast(esc(res.data.message), { error: true }); b.disabled = false; return; }
+      b.textContent = "Saved ✓";
+      toast(`Copy cover saved`, { undo: res.data.undo });
+      notifyChanged();
+    }));
   });
   ["keep", "switch"].forEach((decision) => el.querySelector(`[data-role='id-${decision}']`)?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;

@@ -32,7 +32,7 @@ import mbcache
 import musicbrainz as mb
 from common import connect as db_connect
 
-UA = {"User-Agent": "MusicCompanionMaintenance/1.0 (mikehadfield89@gmail.com)"}
+UA = {"User-Agent": "MusicCompanionMaintenance/1.0 (https://github.com/mjhadfield/music-companion)"}
 WIKI_MIN_INTERVAL = 0.25          # Wikimedia asks for a reasonable rate -- ~4 a second
 TIMEOUT = 15
 FIELDS = ("text", "original_text", "source", "edited", "wiki_url", "wiki_title", "thumbnail_url", "tagline", "area",
@@ -43,6 +43,8 @@ LEFTOVER_PARENS = re.compile(r"\s*\((?:\s|;|,)[^()]{0,80}\)")
 
 _wiki_lock = threading.Lock()
 _wiki_last = 0.0
+_SESSION = requests.Session()
+_SESSION.headers.update(UA)
 
 
 def _wiki_get(url: str, params: dict) -> dict:
@@ -52,7 +54,7 @@ def _wiki_get(url: str, params: dict) -> dict:
         if wait > 0:
             time.sleep(wait)
         _wiki_last = time.monotonic()
-    r = requests.get(url, params=params, headers=UA, timeout=TIMEOUT)
+    r = _SESSION.get(url, params=params, timeout=TIMEOUT)
     r.raise_for_status()
     return r.json()
 
@@ -113,10 +115,10 @@ def lastfm_bio(artist_mbid: str | None, name: str) -> dict | None:
     def fetch():
         params = {"method": "artist.getInfo", "api_key": key, "format": "json", "autocorrect": "0"}
         params.update({"mbid": artist_mbid} if artist_mbid else {"artist": name})
-        r = requests.get("https://ws.audioscrobbler.com/2.0/", params=params, headers=UA, timeout=TIMEOUT)
+        r = _SESSION.get("https://ws.audioscrobbler.com/2.0/", params=params, timeout=TIMEOUT)
         d = r.json() if r.ok else {}
         if d.get("error") and artist_mbid:  # Last.fm doesn't know every mbid -- by name, then
-            r = requests.get("https://ws.audioscrobbler.com/2.0/", params={**params, "artist": name, "mbid": ""}, headers=UA, timeout=TIMEOUT)
+            r = _SESSION.get("https://ws.audioscrobbler.com/2.0/", params={**params, "artist": name, "mbid": ""}, timeout=TIMEOUT)
             d = r.json() if r.ok else {}
         a = d.get("artist") or {}
         return {"text": _clean_lastfm((a.get("bio") or {}).get("content")), "url": a.get("url")}

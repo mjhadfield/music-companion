@@ -23,14 +23,16 @@ Status: needs-work / unreviewed / changed / reviewed (review_status).
 import hashlib
 import json
 import re
+import sqlite3
+import threading
 from collections import defaultdict
 
 import album_years
 import artist_lookup
+import common
 import dupes
 import singles
-from api.albums import _dismissed_pairs, album_profiles, default_primary, discography_groups
-from api.albums import verify as album_verify
+from api.albums import _chunks, _dismissed_pairs, album_profiles, default_primary, discography_groups, verify_albums
 from api.core import ApiError, Req, read_conn, route
 from api.songs import DONE, TODO, _in, live_pairs
 from titles import split_title
@@ -41,16 +43,62 @@ DONE_MARK = "workbench-reviewed:"
 CHECK_MARK = "artist-checked:"
 PLACEMENT_OK = "placement-ok"
 
+_artists_cache_lock = threading.Lock()
+_artists_cache: dict = {"key": None, "payload": None}
+_version_sentinel: dict = {"path_ino": None, "conn": None}
 
-def _compilations(c) -> set[int]:
+
+def _db_data_version_locked() -> tuple | None:
+    """Must be called with `_artists_cache_lock` held."""
+    db_path = common.DB_PATH
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    path_ino = (str(db_path), st.st_ino)
+    if _version_sentinel["path_ino"] != path_ino:
+        old = _version_sentinel["conn"]
+        if old is not None:
+            try:
+                old.close()
+            except sqlite3.Error:
+                pass
+        _version_sentinel["conn"] = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
+        _version_sentinel["path_ino"] = path_ino
+    ver = _version_sentinel["conn"].execute("PRAGMA data_version").fetchone()[0]
+    return (*path_ino, ver)
+
+
+def _db_data_version() -> tuple | None:
+    """Process-local SQLite state tag (path, inode, PRAGMA data_version) that bumps on any commit."""
+    with _artists_cache_lock:
+        return _db_data_version_locked()
+
+
+def _compilations(c, album_ids: set[int] | None = None) -> set[int]:
     """Albums that are compilations: MusicBrainz says so (cached release group), or the title does."""
     comp = set()
-    rg_types = {}
-    for key, payload in c.execute("SELECT key, payload_json FROM mb_cache WHERE key LIKE 'lookup:release-group:%'"):
-        rg = json.loads(payload)
-        if rg:
-            rg_types[key.split(":", 2)[2]] = rg.get("secondaryTypes") or []
-    for aid, title, mbid in c.execute("SELECT id, title, mbid FROM albums"):
+    if album_ids is not None:
+        if not album_ids:
+            return comp
+        rows = []
+        for chunk in _chunks(sorted(album_ids), 800):
+            rows.extend(c.execute(f"SELECT id, title, mbid FROM albums WHERE id IN ({_in(chunk)})", chunk).fetchall())
+        mbids = sorted({mbid for _aid, _title, mbid in rows if mbid})
+        rg_types = {}
+        for chunk in _chunks([f"lookup:release-group:{m}" for m in mbids], 800):
+            for key, payload in c.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(chunk)})", chunk):
+                rg = json.loads(payload)
+                if rg:
+                    rg_types[key.split(":", 2)[2]] = rg.get("secondaryTypes") or []
+    else:
+        rows = c.execute("SELECT id, title, mbid FROM albums").fetchall()
+        rg_types = {}
+        for key, payload in c.execute("SELECT key, payload_json FROM mb_cache WHERE key GLOB 'lookup:release-group:*'"):
+            rg = json.loads(payload)
+            if rg:
+                rg_types[key.split(":", 2)[2]] = rg.get("secondaryTypes") or []
+    for aid, title, mbid in rows:
         if (mbid and "Compilation" in rg_types.get(mbid, [])) or COMPILATION_RE.search(title or ""):
             comp.add(aid)
     return comp
@@ -60,20 +108,46 @@ def placement_issues(c, artist_ids: list[int]) -> dict[int, list[dict]]:
     """artist -> songs filed under the wrong album, each with the album proposed instead."""
     if not artist_ids:
         return {}
-    comp = _compilations(c)
-    credits = defaultdict(set)
-    for album_id, artist_id in c.execute("SELECT album_id, artist_id FROM album_artists"):
-        credits[album_id].add(artist_id)
-    titles = dict(c.execute("SELECT id, title FROM albums").fetchall())
-    ok = {r[0] for r in c.execute("SELECT entity_id FROM review_marks WHERE entity_type = 'song' AND mark = ?", (PLACEMENT_OK,))}
     plays_from = defaultdict(list)
     for sid, album_id, n in c.execute(
             f"""SELECT sc.song_id, sc.album_id, count(*) FROM scrobbles sc JOIN songs s ON s.id = sc.song_id
                 WHERE s.artist_id IN ({_in(artist_ids)}) AND sc.album_id IS NOT NULL GROUP BY 1, 2 ORDER BY 3 DESC""", artist_ids):
         plays_from[sid].append((album_id, n))
+    song_rows = c.execute(
+        f"SELECT id, title, artist_id, album_id FROM songs WHERE artist_id IN ({_in(artist_ids)}) AND album_id IS NOT NULL",
+        artist_ids,
+    ).fetchall()
+    if not song_rows:
+        return {}
+    if len(artist_ids) <= 50:
+        ref_albums = sorted({r[3] for r in song_rows} | {a for lst in plays_from.values() for a, _n in lst})
+        ref_songs = [r[0] for r in song_rows]
+        comp = _compilations(c, set(ref_albums))
+        credits = defaultdict(set)
+        titles = {}
+        for chunk in _chunks(ref_albums, 800):
+            marks = _in(chunk)
+            for album_id, artist_id in c.execute(f"SELECT album_id, artist_id FROM album_artists WHERE album_id IN ({marks})", chunk):
+                credits[album_id].add(artist_id)
+            titles.update(c.execute(f"SELECT id, title FROM albums WHERE id IN ({marks})", chunk).fetchall())
+        ok = set()
+        for chunk in _chunks(ref_songs, 800):
+            ok.update(
+                r[0]
+                for r in c.execute(
+                    f"SELECT entity_id FROM review_marks WHERE entity_type = 'song' AND mark = ? AND entity_id IN ({_in(chunk)})",
+                    [PLACEMENT_OK, *chunk],
+                )
+            )
+    else:
+        comp = _compilations(c)
+        credits = defaultdict(set)
+        for album_id, artist_id in c.execute("SELECT album_id, artist_id FROM album_artists"):
+            credits[album_id].add(artist_id)
+        titles = dict(c.execute("SELECT id, title FROM albums").fetchall())
+        ok = {r[0] for r in c.execute("SELECT entity_id FROM review_marks WHERE entity_type = 'song' AND mark = ?", (PLACEMENT_OK,))}
     out = defaultdict(list)
-    for sid, title, artist_id, album_id in c.execute(
-            f"SELECT id, title, artist_id, album_id FROM songs WHERE artist_id IN ({_in(artist_ids)}) AND album_id IS NOT NULL", artist_ids):
+    for sid, title, artist_id, album_id in song_rows:
         if sid in ok:
             continue
         candidates = [(a, n) for a, n in plays_from[sid] if artist_id in credits[a] and a != album_id]
@@ -162,10 +236,13 @@ def signature(items: dict) -> str:
     return hashlib.sha1("|".join(keys).encode()).hexdigest()[:16]
 
 
-def _flags_by_artist(c) -> dict[int, list[dict]]:
+def _flags_by_artist(c, artist_id: int | None = None) -> dict[int, list[dict]]:
     """Verify flags (Albums > Verify) grouped by the album's artist."""
-    flagged = album_verify(Req({}, {}))["flagged"]
-    owner = dict(c.execute("SELECT id, artist_id FROM albums WHERE mbid IS NOT NULL").fetchall())
+    flagged = verify_albums(c, artist_id=artist_id)["flagged"]
+    if artist_id is not None:
+        owner = {f["albumId"]: artist_id for f in flagged}
+    else:
+        owner = dict(c.execute("SELECT id, artist_id FROM albums WHERE mbid IS NOT NULL").fetchall())
     out = defaultdict(list)
     for f in flagged:
         if f["albumId"] in owner:
@@ -182,12 +259,12 @@ def _counts(items: dict) -> dict:
 
 
 # ---- Review status: one stamp per artist ------------------------------------------------------------
-def _artist_albums(c, artist_ids: list[int] | None = None) -> dict[int, list[dict]]:
+def _artist_albums(c, artist_ids: list[int] | None = None, *, type_plan: dict | None = None) -> dict[int, list[dict]]:
     """Every album credited to each artist (album_artists), most played first, with its release type
     as it is now and what MusicBrainz makes it (release_types.plan)."""
     import release_types
     where = f"WHERE aa.artist_id IN ({_in(artist_ids)})" if artist_ids is not None else ""
-    plan = {r["albumId"]: r for r in release_types.plan(c, artist_ids[0] if artist_ids and len(artist_ids) == 1 else None)}
+    plan = type_plan if type_plan is not None else {r["albumId"]: r for r in release_types.plan(c, artist_ids[0] if artist_ids and len(artist_ids) == 1 else None)}
     out = defaultdict(list)
     for r in c.execute(f"""
             SELECT aa.artist_id, al.id, al.title, al.mbid, al.cover_status, al.year, al.release_type, al.release_type_source,
@@ -258,13 +335,14 @@ def _no_mbid_ok(c) -> set[int]:
 def workbench(req):
     """One artist, whatever their state: what's outstanding, every album (to look over and fix in
     place), the most played songs, the shows, and the review status."""
+    import release_types
     from merge import linked_artists
     artist_id = req.int("artistId", required=True)
     with read_conn() as c:
         artist = c.execute("SELECT id, name, mbid FROM artists WHERE id = ?", (artist_id,)).fetchone()
         if not artist:
             raise ApiError("artist not found", 404)
-        items = outstanding(c, [artist_id], with_flags=_flags_by_artist(c))[artist_id]
+        items = outstanding(c, [artist_id], with_flags=_flags_by_artist(c, artist_id=artist_id))[artist_id]
         album_ids = sorted({i for g in items["albumGroups"] for i in g["albumIds"]} | {i for s in items["similar"].values() for i in s}
                            | set(map(int, items["similar"])) | {m["albumId"] for m in items["missing"]} | {f["albumId"] for f in items["flags"]})
         profiles = album_profiles(c, album_ids)
@@ -282,7 +360,8 @@ def workbench(req):
         batches = [{"batchId": r[0], "label": r[1], "at": r[2], "undoneAt": r[3], **json.loads(r[4] or "{}")} for r in c.execute(
             "SELECT id, label, created_at, undone_at, summary_json FROM batches WHERE json_extract(summary_json, '$.artistId') = ? ORDER BY id DESC LIMIT 15",
             (artist_id,))]
-        albums = _artist_albums(c, [artist_id]).get(artist_id, [])
+        type_plan = {r["albumId"]: r for r in release_types.plan(c, artist_id)}
+        albums = _artist_albums(c, [artist_id], type_plan=type_plan).get(artist_id, [])
         vinyl = defaultdict(list)
         for aid, vid, title, fmt, rel in c.execute(
                 f"SELECT album_id, id, raw_title_text, format, discogs_release_id FROM vinyl_holdings WHERE album_id IN ({_in([a['albumId'] for a in albums])})",
@@ -296,8 +375,16 @@ def workbench(req):
                 f"""SELECT so.album_id, so.id, so.title, (SELECT count(DISTINCT ss.setlist_id) FROM setlist_songs ss WHERE ss.song_id = so.id)
                     FROM songs so WHERE so.album_id IN ({_in(unused)}) ORDER BY so.title""", unused):
             filed[aid].append({"songId": sid, "title": title, "shows": shows})
-        mb_years = album_years.mb_years(c, [a["mbid"] for a in albums if a["mbid"] and not a["year"]])
-        lookup_pending = artist_lookup.pending(c, artist_id)
+        artist_mbids = common.artist_mbid_sets(c, [artist_id]).get(artist_id, set())
+        if artist_mbids:
+            owner_mbids = {r[0] for r in c.execute(
+                f"SELECT DISTINCT ar.mbid FROM albums al JOIN artists ar ON ar.id = al.artist_id "
+                f"WHERE al.id IN ({_in([a['albumId'] for a in albums])}) AND ar.mbid IS NOT NULL",
+                [a["albumId"] for a in albums],
+            )}
+            artist_mbids = artist_mbids | owner_mbids
+        mb_years = album_years.mb_years(c, [a["mbid"] for a in albums if a["mbid"] and not a["year"]], artist_mbids=artist_mbids)
+        lookup_pending = artist_lookup.pending(c, artist_id, type_plan=type_plan, mb_years_map=mb_years)
         for a in albums:
             a["pressings"] = vinyl.get(a["albumId"], [])
             if a["mbid"] in mb_years and not a["year"]:
@@ -311,8 +398,8 @@ def workbench(req):
         shows = c.execute("SELECT count(*), min(event_date), max(event_date), count(DISTINCT venue_id) FROM setlists WHERE artist_id = ?", (artist_id,)).fetchone()
         last = c.execute("SELECT v.name FROM setlists st LEFT JOIN venues v ON v.id = st.venue_id WHERE st.artist_id = ? ORDER BY st.event_date DESC LIMIT 1", (artist_id,)).fetchone()
         links = [{"artistId": i, "name": c.execute("SELECT name FROM artists WHERE id = ?", (i,)).fetchone()[0]} for i in linked_artists(c, artist_id)]
-        marks = {r[0]: r[1] for r in c.execute("SELECT mark, created_at FROM review_marks WHERE entity_type = 'artist' AND entity_id = ? AND mark LIKE ?", (artist_id, CHECK_MARK + "%"))}
-        no_mbid_ok = artist_id in _no_mbid_ok(c)
+        marks = {r[0]: r[1] for r in c.execute("SELECT mark, created_at FROM review_marks WHERE entity_type = 'artist' AND entity_id = ? AND mark GLOB ?", (artist_id, CHECK_MARK + "*"))}
+        no_mbid_ok = c.execute("SELECT 1 FROM review_marks WHERE entity_type = 'artist' AND entity_id = ? AND mark = 'no-mbid'", (artist_id,)).fetchone() is not None
     counts = _counts(items)
     total = sum(counts.values())
     status, at = review_status(total, marked, albums, marks)
@@ -330,9 +417,10 @@ def _all_outstanding(c) -> tuple[dict, dict, dict, set]:
     """-> (plays, names, outstanding items per artist, done marks) for every artist with plays or albums."""
     plays = dict(c.execute("SELECT artist_id, count(*) FROM scrobbles GROUP BY artist_id").fetchall())
     names = dict(c.execute("SELECT id, name FROM artists").fetchall())
-    artist_ids = [a for a in names if plays.get(a) or c.execute("SELECT 1 FROM albums WHERE artist_id = ? LIMIT 1", (a,)).fetchone()]
+    have_albums = {r[0] for r in c.execute("SELECT DISTINCT artist_id FROM albums")}
+    artist_ids = [a for a in names if plays.get(a) or a in have_albums]
     all_items = outstanding(c, artist_ids, with_flags=_flags_by_artist(c))
-    marks = {(r[0], r[1]) for r in c.execute("SELECT entity_id, mark FROM review_marks WHERE entity_type = 'artist' AND mark LIKE ?", (DONE_MARK + "%",))}
+    marks = {(r[0], r[1]) for r in c.execute("SELECT entity_id, mark FROM review_marks WHERE entity_type = 'artist' AND mark GLOB ?", (DONE_MARK + "*",))}
     return plays, names, all_items, marks
 
 
@@ -344,6 +432,11 @@ COUNT_KEYS = ("albumGroups", "singles", "missing", "flags", "songEdition", "song
 def artists(req):
     """Every artist with plays or albums, most played first: review status, what's outstanding,
     what their albums look like and what's missing (counts and gaps leave out the zeros)."""
+    ver = _db_data_version()
+    if ver is not None:
+        with _artists_cache_lock:
+            if _artists_cache["key"] == ver and _artists_cache["payload"] is not None:
+                return _artists_cache["payload"]
     with read_conn() as c:
         plays, names, all_items, marks = _all_outstanding(c)
         albums = _artist_albums(c)
@@ -367,10 +460,17 @@ def artists(req):
                                                     live_to_settle=live.get(artist_id, 0)).items() if v}})
     rows.sort(key=lambda r: (-r["plays"], r["name"] or ""))
     work = [r for r in rows if r["status"] == "needs-work"]
-    return {"count": len(rows), "items": rows,
-            "statuses": {k: sum(r["status"] == k for r in rows) for k in STATUSES},
-            "totals": {k: sum(r["counts"].get(k, 0) for r in work) for k in COUNT_KEYS},
-            "gaps": {k: sum(k in r["gaps"] for r in rows) for k in GAP_KEYS}}
+    payload = {"count": len(rows), "items": rows,
+               "statuses": {k: sum(r["status"] == k for r in rows) for k in STATUSES},
+               "totals": {k: sum(r["counts"].get(k, 0) for r in work) for k in COUNT_KEYS},
+               "gaps": {k: sum(k in r["gaps"] for r in rows) for k in GAP_KEYS}}
+    if ver is not None:
+        with _artists_cache_lock:
+            # Store only if the database didn't advance while we were reading it
+            if _db_data_version_locked() == ver:
+                _artists_cache["key"] = ver
+                _artists_cache["payload"] = payload
+    return payload
 
 
 @route("GET", "/api/search")

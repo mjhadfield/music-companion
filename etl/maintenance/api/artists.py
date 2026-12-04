@@ -114,7 +114,7 @@ def mapped(req):
     with read_conn() as c:
         items = [x for x in _artist_rows(c) if x["mbid"]]
         info = {k[len("lookup:artist:"):]: json.loads(v) for k, v in c.execute(
-            "SELECT key, payload_json FROM mb_cache WHERE key LIKE 'lookup:artist:%'")}
+            "SELECT key, payload_json FROM mb_cache WHERE key GLOB 'lookup:artist:*'")}
     total = len(items)
     if only_id:
         items = [x for x in items if x["artistId"] == only_id]
@@ -452,9 +452,9 @@ def verify(req):
               AND NOT EXISTS (SELECT 1 FROM review_marks m WHERE m.entity_type = 'artist' AND m.entity_id = ar.id AND m.mark = 'verified:artist-mbid')
             """).fetchall()
         lookups = {k[len("lookup:artist:"):]: json.loads(v) for k, v in c.execute(
-            "SELECT key, payload_json FROM mb_cache WHERE key LIKE 'lookup:artist:%'")}
+            "SELECT key, payload_json FROM mb_cache WHERE key GLOB 'lookup:artist:*'")}
         browses = {k[len("browse:release-groups:"):]: json.loads(v) for k, v in c.execute(
-            "SELECT key, payload_json FROM mb_cache WHERE key LIKE 'browse:release-groups:%'")}
+            "SELECT key, payload_json FROM mb_cache WHERE key GLOB 'browse:release-groups:*'")}
         checked_ids = [a[0] for a in artists if a[2] in lookups]
         alias_sets = artist_mbid_sets(c, checked_ids) if checked_ids else {}
         titles = defaultdict(list)

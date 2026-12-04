@@ -135,6 +135,7 @@ def holdings(c, ids: list[int] | None = None) -> list[dict]:
                    | {f"lookup:discogs-api:{r[2]}" for r in rows if r[2]})
 
     look_cols = {r[1] for r in c.execute("PRAGMA table_info(vinyl_holdings)")}
+    pressing_years = {r[0]: r[1] for r in c.execute("SELECT id, pressing_year FROM vinyl_holdings")} if "pressing_year" in look_cols else {}
     looks = {r[0]: r[1:] for r in c.execute("SELECT id, cover_file, display_title, release_year FROM vinyl_holdings")} if "cover_file" in look_cols else {}
     presses = {r[0]: r[1:] for r in c.execute("SELECT id, press_kind, press_year FROM vinyl_holdings")} if "press_kind" in look_cols else {}
     detailed = {r[0] for r in c.execute("SELECT holding_id FROM vinyl_details")}
@@ -155,7 +156,7 @@ def holdings(c, ids: list[int] | None = None) -> list[dict]:
         discogs_key = f"lookup:discogs-release:{rel_id}"
         discogs = cache.get(discogs_key) if rel_id else None
         fmt_info = parse_format(fmt)
-        pressing_year = released.get(str(rel_id)) if rel_id else None
+        pressing_year = pressing_years.get(vid) or (released.get(str(rel_id)) if rel_id else None)
         press_kind, press_year = presses.get(vid, (None, None))
         detected = {"reissue": fmt_info["reissue"], "year": pressing_year}
         if press_kind:  # set by hand: what Discogs' tags and dates imply is overruled
@@ -643,6 +644,122 @@ def fetch_details(req):
         raise ApiError(f"Discogs doesn't know release {row[1]}", 404)
     return {"vinylId": vid, "country": d.get("country"), "released": d.get("released") or d.get("year"), "tracks": len(d.get("tracklist") or []),
             "styles": d.get("styles") or []}
+
+
+@route("POST", "/api/vinyl/prepare", mutating=True)
+def prepare_record(req):
+    """Fetch Discogs pressing details + MusicBrainz metadata + cover options for one record."""
+    import mbcache
+    import suggest
+    vid = req.int("vinylId", required=True)
+    with read_conn() as c:
+        row = c.execute(
+            """SELECT v.id, v.album_id, v.discogs_release_id, v.mb_release_id, v.cover_file,
+                      al.mbid, al.title, al.cover_status
+               FROM vinyl_holdings v
+               LEFT JOIN albums al ON al.id = v.album_id
+               WHERE v.id = ?""",
+            (vid,),
+        ).fetchone()
+    if not row:
+        raise ApiError("holding not found", 404)
+    _, album_id, rel_id, mb_rel, cover_file, album_mbid, album_title, cover_status = row
+
+    full_release = None
+    discogs_error = None
+    if rel_id:
+        try:
+            full_release = mbcache.discogs_release_full(rel_id)
+        except Exception as exc:  # noqa: BLE001 -- external service: still return any MB details below
+            discogs_error = f"Discogs request failed: {exc}"
+
+    rg = None
+    if album_mbid:
+        try:
+            rg = mbcache.release_group(album_mbid)
+        except Exception:  # noqa: BLE001
+            rg = None
+
+    master_groups = []
+    master_id = (full_release or {}).get("master_id")
+    if master_id and not album_mbid:
+        try:
+            for rg_id in (mbcache.discogs_master_groups(int(master_id)) or [])[:3]:
+                cand = mbcache.release_group(rg_id)
+                if cand:
+                    master_groups.append({
+                        "mbid": rg_id,
+                        "title": cand.get("title"),
+                        "firstReleaseDate": cand.get("firstReleaseDate"),
+                    })
+        except Exception:  # noqa: BLE001
+            pass
+
+    pressing = None
+    if rel_id and full_release:
+        with write_tx() as c:
+            try:
+                d = suggest.fetch_pressing_details(c, vid, album_id, rel_id)
+            except Exception as exc:  # noqa: BLE001
+                discogs_error = discogs_error or f"Discogs request failed: {exc}"
+                d = None
+            if d:
+                pressing = {
+                    "country": d.get("country"),
+                    "released": d.get("released") or d.get("year"),
+                    "tracks": len(d.get("tracklist") or []),
+                    "styles": d.get("styles") or [],
+                }
+            refreshed = c.execute(
+                """SELECT v.mb_release_id, v.cover_file, al.mbid, al.cover_status
+                   FROM vinyl_holdings v LEFT JOIN albums al ON al.id = v.album_id
+                   WHERE v.id = ?""",
+                (vid,),
+            ).fetchone()
+            if refreshed:
+                mb_rel, cover_file, album_mbid, cover_status = refreshed
+
+    cover_choices = []
+    if album_mbid:
+        cover_choices.append({
+            "source": "caa-album",
+            "label": "Cover Art Archive (album)",
+            "url": f"https://coverartarchive.org/release-group/{album_mbid}/front-500",
+            "thumb": f"https://coverartarchive.org/release-group/{album_mbid}/front-250",
+        })
+    if mb_rel:
+        cover_choices.append({
+            "source": "caa-release",
+            "label": "Cover Art Archive (this pressing)",
+            "url": f"https://coverartarchive.org/release/{mb_rel}/front-500",
+            "thumb": f"https://coverartarchive.org/release/{mb_rel}/front-250",
+        })
+    for i, im in enumerate((full_release or {}).get("images") or []):
+        uri = im.get("uri")
+        if not uri:
+            continue
+        cover_choices.append({
+            "source": "discogs",
+            "label": f"Discogs photo {i + 1}{' (primary)' if im.get('type') == 'primary' else ''}",
+            "url": uri,
+            "thumb": im.get("uri150") or uri,
+            "width": im.get("width"),
+            "height": im.get("height"),
+        })
+
+    return {
+        "vinylId": vid,
+        "albumId": album_id,
+        "albumTitle": album_title,
+        "albumMbid": album_mbid,
+        "albumHasCover": cover_status == "ok",
+        "copyHasCover": bool(cover_file),
+        "pressing": pressing,
+        "releaseGroup": {"title": rg.get("title"), "firstReleaseDate": rg.get("firstReleaseDate")} if rg else None,
+        "masterGroups": master_groups,
+        "coverChoices": cover_choices,
+        "discogsError": discogs_error,
+    }
 
 
 PRESS_KINDS = ("original", "reissue", "repress")

@@ -20,7 +20,7 @@ Usage:
 """
 import json
 import os
-import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -87,6 +87,35 @@ BACKUP_DIR = DB_PATH.parent / ".refresh_backups"
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
 _general.JOBS, _general.JOBS_LOCK = jobs, jobs_lock
+MAX_COMPLETED_JOBS = 50
+
+
+def _prune_jobs() -> None:
+    """Cap finished in-memory job logs while preserving running jobs and pending refreshes.
+    Call with jobs_lock held."""
+    evictable = [
+        jid
+        for jid, job in jobs.items()
+        if job.get("done")
+        and not (
+            job.get("kind") == "refresh"
+            and job.get("decision") is None
+            and job.get("returncode") == 0
+        )
+    ]
+    for jid in evictable[:-MAX_COMPLETED_JOBS] if len(evictable) > MAX_COMPLETED_JOBS else ():
+        jobs.pop(jid, None)
+
+
+def _sqlite_backup(src_path: Path, dst_path: Path) -> None:
+    """Consistent online SQLite backup (safe across concurrent readers and WAL mode)."""
+    src = sqlite3.connect(src_path, timeout=15)
+    dst = sqlite3.connect(dst_path, timeout=15)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
 
 
 def _pending_refresh() -> str | None:
@@ -128,6 +157,7 @@ def run_job(job_id: str, cmd_args: list[str]) -> None:
     with jobs_lock:
         jobs[job_id]["done"] = True
         jobs[job_id]["returncode"] = proc.returncode
+        _prune_jobs()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -165,6 +195,9 @@ class Handler(BaseHTTPRequestHandler):
         fn, mutating = entry
         try:
             if mutating:
+                busy = _busy_reason(kinds=("refresh", "refresh-auto"))
+                if busy:
+                    return self._send_json({"error": "busy", "message": f"Can't edit right now: {busy}."}, 409) or True
                 merge.ensure_snapshot()
             result = fn(Req(query, body))
             payload, status = result if isinstance(result, tuple) else (result, 200)
@@ -272,6 +305,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         job_id = uuid.uuid4().hex
         with jobs_lock:
+            _prune_jobs()
             jobs[job_id] = {"lines": [], "done": False, "returncode": None, "kind": "refresh-auto", "backup": None,
                             "decision": "accepted", "runBefore": run_before}
         threading.Thread(target=run_job, args=(job_id, ["etl/refresh.py", "--listenbrainz"]), daemon=True).start()
@@ -298,16 +332,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(out)
 
     def _handle_run(self, body):
-        busy = _busy_reason(kinds=("refresh-auto",))
+        busy = _busy_reason()
         if busy:
             return self._send_json({"error": busy + " -- try again in a minute."}, status=409)
-        # A second refresh on top of an undecided one would leave two backups where rejecting the older
-        # silently throws away the newer run too -- settle the first one before starting another.
-        with jobs_lock:
-            pending = _pending_refresh()
-        if pending:
-            return self._send_json({"error": "The last refresh is still waiting for Accept / Reject -- decide that one first."},
-                                   status=409)
         args = []
         if body.get("listenbrainz"):
             args.append("--listenbrainz")
@@ -318,9 +345,10 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("discogsApi"):
             args.append("--discogs-api")
         elif body.get("discogsFile"):
-            csv_path = ROOT / "imports" / body["discogsFile"]
-            if not csv_path.is_file():
-                return self._send_json({"error": f"{csv_path} not found"}, status=400)
+            imports_root = (ROOT / "imports").resolve()
+            csv_path = (imports_root / str(body["discogsFile"])).resolve()
+            if not csv_path.is_relative_to(imports_root) or not csv_path.is_file():
+                return self._send_json({"error": f"{body['discogsFile']} not found"}, status=400)
             args += ["--discogs", str(csv_path)]
         if not args:
             return self._send_json({"error": "Select at least one source to refresh."}, status=400)
@@ -331,8 +359,9 @@ class Handler(BaseHTTPRequestHandler):
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         job_id = uuid.uuid4().hex
         backup_path = BACKUP_DIR / f"{job_id}.sqlite"
-        shutil.copy2(DB_PATH, backup_path)
+        _sqlite_backup(DB_PATH, backup_path)
         with jobs_lock:
+            _prune_jobs()
             jobs[job_id] = {"lines": [], "done": False, "returncode": None, "kind": "refresh", "backup": backup_path, "decision": None}
         threading.Thread(target=run_job, args=(job_id, ["etl/refresh.py", *args]), daemon=True).start()
         self._send_json({"jobId": job_id})
@@ -340,8 +369,12 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_build(self):
         if DB_OVERRIDDEN:
             return self._send_json({"error": "Publishing is disabled on a test instance (MUSIC_DB_PATH is overridden)."}, status=409)
+        busy = _busy_reason()
+        if busy:
+            return self._send_json({"error": busy + " -- try again once it finishes."}, status=409)
         job_id = uuid.uuid4().hex
         with jobs_lock:
+            _prune_jobs()
             jobs[job_id] = {"lines": [], "done": False, "returncode": None, "kind": "build", "backup": None, "decision": None}
         threading.Thread(target=run_job, args=(job_id, ["etl/build_public_db.py"]), daemon=True).start()
         self._send_json({"jobId": job_id})
@@ -362,13 +395,15 @@ class Handler(BaseHTTPRequestHandler):
         if action == "reject":
             if not backup_path or not backup_path.is_file():
                 return self._send_json({"error": "backup no longer available"}, status=500)
-            shutil.copy2(backup_path, DB_PATH)
+            _sqlite_backup(backup_path, DB_PATH)
         # Either way the backup has done its job.
         if backup_path and backup_path.is_file():
             backup_path.unlink()
         with jobs_lock:
             jobs[job_id]["decision"] = "accepted" if action == "accept" else "rejected"
-        self._send_json({"decision": jobs[job_id]["decision"]})
+            _prune_jobs()
+            decision = jobs[job_id]["decision"]
+        self._send_json({"decision": decision})
 
 
 def _lan_ip() -> str:

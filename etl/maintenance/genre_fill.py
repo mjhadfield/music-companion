@@ -313,8 +313,10 @@ def apply(c) -> tuple[list[dict], dict]:
 def undo_artist_rows(c, h: dict) -> None:
     for aid, gid in h.get("inserted") or []:
         c.execute("DELETE FROM artist_mb_genres WHERE artist_id = ? AND genre_id = ?", (aid, gid))
-    c.executemany("INSERT OR REPLACE INTO artist_mb_genres (artist_id, genre_id, votes, fetched_at) VALUES (?, ?, ?, ?)",
-                  [tuple(r) for r in h.get("replaced") or []])
+    for r in h.get("replaced") or []:
+        aid, gid = r[0], r[1]
+        if c.execute("SELECT 1 FROM artists WHERE id = ?", (aid,)).fetchone() and c.execute("SELECT 1 FROM genres WHERE id = ?", (gid,)).fetchone():
+            c.execute("INSERT OR REPLACE INTO artist_mb_genres (artist_id, genre_id, votes, fetched_at) VALUES (?, ?, ?, ?)", tuple(r))
 
 
 # -- the schedule ----------------------------------------------------------------------------

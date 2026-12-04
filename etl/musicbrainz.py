@@ -14,13 +14,25 @@ import time
 
 import requests
 
-USER_AGENT = "MusicCompanionMaintenance/1.0 (mikehadfield89@gmail.com)"
+USER_AGENT = "MusicCompanionMaintenance/1.0 (https://github.com/mjhadfield/music-companion)"
 BASE_URL = "https://musicbrainz.org/ws/2"
 MIN_INTERVAL_SECONDS = 1.0
 TIMEOUT_SECONDS = 10
 
 _rate_lock = threading.Lock()
 _last_request_at = 0.0
+_SESSION = requests.Session()
+_SESSION.headers.update({"User-Agent": USER_AGENT})
+
+
+def _retry_wait(resp: requests.Response, attempt: int) -> float:
+    ra = (resp.headers.get("Retry-After") or "").strip()
+    if ra:
+        try:
+            return min(max(float(ra), 1.0), 30.0)
+        except ValueError:
+            pass
+    return RETRY_BACKOFF_SECONDS * (attempt + 1)
 
 
 def _throttle() -> None:
@@ -51,10 +63,9 @@ def _mb_get(path: str, params: dict) -> dict:
     for attempt in range(MAX_RETRIES + 1):
         _throttle()
         try:
-            resp = requests.get(
+            resp = _SESSION.get(
                 f"{BASE_URL}/{path}",
                 params={**params, "fmt": "json"},
-                headers={"User-Agent": USER_AGENT},
                 timeout=TIMEOUT_SECONDS,
             )
         except requests.exceptions.RequestException:
@@ -62,8 +73,8 @@ def _mb_get(path: str, params: dict) -> dict:
                 time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
                 continue
             raise
-        if resp.status_code == 503 and attempt < MAX_RETRIES:
-            time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
+        if resp.status_code in (429, 503) and attempt < MAX_RETRIES:
+            time.sleep(_retry_wait(resp, attempt))
             continue
         resp.raise_for_status()
         return resp.json()
@@ -144,10 +155,9 @@ def _mb_lookup(entity: str, mbid: str, params: dict | None = None) -> dict | Non
     for attempt in range(MAX_RETRIES + 1):
         _throttle()
         try:
-            resp = requests.get(
+            resp = _SESSION.get(
                 f"{BASE_URL}/{entity}/{mbid}" if mbid else f"{BASE_URL}/{entity}",
                 params={**(params or {}), "fmt": "json"},
-                headers={"User-Agent": USER_AGENT},
                 timeout=TIMEOUT_SECONDS,
             )
         except requests.exceptions.RequestException:
@@ -157,8 +167,8 @@ def _mb_lookup(entity: str, mbid: str, params: dict | None = None) -> dict | Non
             raise
         if resp.status_code == 404:
             return None
-        if resp.status_code == 503 and attempt < MAX_RETRIES:
-            time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
+        if resp.status_code in (429, 503) and attempt < MAX_RETRIES:
+            time.sleep(_retry_wait(resp, attempt))
             continue
         resp.raise_for_status()
         return resp.json()

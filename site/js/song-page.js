@@ -25,13 +25,14 @@ function renderSong(id) {
   for (const x of theirs) {
     if (ids.includes(x.id) || !base || normTitle(x.title) !== base) continue;
     const k = trackKey(x.title);
-    const v = versionsByKey.get(k) || { id: x.id, title: x.title, top: -1, variant: variantOf(x.title), plays: 0, shows: 0 };
+    const v = versionsByKey.get(k) || { id: x.id, rowIds: [], title: x.title, top: -1, variant: variantOf(x.title), plays: 0, shows: 0 };
+    v.rowIds.push(x.id);
     v.plays += x.plays;
     if (x.plays > v.top) Object.assign(v, { id: x.id, title: x.title, top: x.plays });  // named after its most played row
     versionsByKey.set(k, v);
   }
   const versions = [...versionsByKey.values()].sort((a, b) => b.plays - a.plays);
-  versions.forEach((v) => { v.shows = query(`SELECT count(DISTINCT setlist_id) AS n FROM setlist_songs WHERE song_id = ?`, [v.id])[0].n; });
+  versions.forEach((v) => { v.shows = query(`SELECT count(DISTINCT setlist_id) AS n FROM setlist_songs WHERE song_id IN (${v.rowIds.map(() => "?").join(",")})`, v.rowIds)[0].n; });
 
   const plays = query(`SELECT played_at FROM scrobbles WHERE song_id IN (${marks}) ORDER BY played_at`, ids).map((r) => r.played_at);
   const n = plays.length, first = plays[0], last = plays[n - 1];
@@ -137,7 +138,7 @@ function renderSong(id) {
           <div class="ap-artist"><a href="#/artist/${song.artist_id}">${esc(song.artist_name)}</a>${album ? ` <span class="subtle">·</span> <a class="sp-from" href="#/album/${album.id}">${esc(album.title)}</a>${album.year ? ` <span class="subtle">(${album.year})</span>` : ""}` : ""}</div>
           ${album ? genreTagsHtml(albumGenreNames(album.id), "", "songs") : ""}
           <div class="ap-kpis">
-            ${kpi(tooShort ? "—" : apFmt(n), tooShort ? "too short to scrobble" : `plays${listened ? ` · ${listened}` : ""}`, "accent")}
+            ${kpi(tooShort ? "—" : apFmt(n), tooShort ? "short track (≤ 30s)" : `plays${listened ? ` · ${listened}` : ""}`, "accent")}
             ${kpi(rank ? `#${apFmt(rank)}` : "—", rank ? `of ${apFmt(songCount)} ${song.artist_name} songs` : "not played yet")}
             ${kpi(first ? apMonthYear(first) : "—", "first played")}
             ${kpi(last ? relativeDay(last) : "—", "last played")}

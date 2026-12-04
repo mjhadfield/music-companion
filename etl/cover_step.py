@@ -53,6 +53,93 @@ def import_run(conn, after_run: int | None) -> int:
     return run_id
 
 
+def _fetch_pending_covers(conn, fetch: list[dict], upgrade=(), after_run: int | None = None,
+                          deferred: int = 0, log=None, progress=None, cancelled=None) -> dict:
+    """Download pending front covers into staging + import_events, and record summary."""
+    result = {"found": 0, "notOnArchive": 0, "upgraded": 0, "deferred": deferred, "bytes": 0}
+    if not fetch and not upgrade:
+        return result
+
+    run_id = import_run(conn, after_run)
+    total = len(fetch)
+    for i, a in enumerate(fetch):
+        if cancelled and cancelled():
+            if log:
+                log("Cancelled.")
+            break
+        if progress:
+            progress(i, total, a.get("title") or "")
+        size = covers.wanted_size(a["plays"], a["vinyl"])
+        content = covers.caa_front(a["mbid"], size)
+        if content:
+            covers.save_pending(a["id"], content)
+            conn.execute("INSERT INTO import_events (run_id, kind, entity_type, entity_id, detail_json) VALUES (?, 'new_cover', 'cover', ?, ?)",
+                         (run_id, a["id"], json.dumps({"mbid": a["mbid"], "size": size, "bytes": len(content)})))
+            result["found"] += 1
+            result["bytes"] += len(content)
+            if log and a.get("title"):
+                log(f"  + {a['title']} ({len(content) // 1024} KB)")
+        else:
+            conn.execute("UPDATE albums SET cover_status = 'none', cover_updated_at = datetime('now') WHERE id = ? AND cover_status IS NULL", (a["id"],))
+            result["notOnArchive"] += 1
+        conn.commit()
+        if i + 1 < total:
+            time.sleep(PAUSE)
+    if progress and total and not (cancelled and cancelled()):
+        progress(total, total)
+    for a, path in upgrade:
+        if cancelled and cancelled():
+            break
+        content = covers.caa_front(a["mbid"], covers.FULL)
+        if content and len(content) > path.stat().st_size:
+            path.write_bytes(content)
+            if path.parent == covers.COVERS_DIR:
+                conn.execute("UPDATE albums SET cover_updated_at = datetime('now') WHERE id = ?", (a["id"],))
+                conn.commit()
+            result["upgraded"] += 1
+        time.sleep(PAUSE)
+
+    # on the run's own summary, so the Inbox's Runs table shows it beside the scrobbles
+    row = conn.execute("SELECT summary_json FROM import_runs WHERE id = ?", (run_id,)).fetchone()
+    summary = json.loads(row[0] or "{}") if row else {}
+    summary["covers"] = result
+    if result["found"]:
+        events = summary.setdefault("events", {})
+        events["new_cover"] = events.get("new_cover", 0) + result["found"]
+    conn.execute("UPDATE import_runs SET summary_json = ? WHERE id = ?", (json.dumps(summary), run_id))
+    conn.commit()
+    return result
+
+
+def queue_top_uncovered(conn, limit: int = 40, log=print, progress=None, cancelled=None) -> dict:
+    """Queue up to `limit` highest-priority uncovered albums with an MBID into Inbox > Covers."""
+    open_items = {r[0] for r in conn.execute("SELECT entity_id FROM import_events WHERE kind = 'new_cover' AND reviewed_at IS NULL")}
+    rows = conn.execute("""
+        SELECT al.id, al.mbid, al.title,
+               (SELECT count(*) FROM scrobbles s WHERE s.album_id = al.id) AS plays,
+               EXISTS (SELECT 1 FROM vinyl_holdings v WHERE v.album_id = al.id) AS vinyl,
+               EXISTS (SELECT 1 FROM review_marks rm
+                       WHERE rm.entity_type = 'album' AND rm.entity_id = al.id AND rm.mark = ?) AS rejected
+        FROM albums al
+        WHERE al.mbid IS NOT NULL AND al.cover_status IS NULL
+        ORDER BY vinyl DESC, plays DESC, al.id
+    """, (REJECTED,)).fetchall()
+    fetch = [
+        {"id": r[0], "mbid": r[1], "title": r[2], "plays": r[3], "vinyl": bool(r[4]), "rejected": bool(r[5])}
+        for r in rows
+        if not r[5] and r[0] not in open_items and not covers.pending_path(r[0]).is_file()
+    ]
+    deferred = max(0, len(fetch) - limit)
+    fetch = fetch[:limit]
+    if not fetch:
+        log("No uncovered albums with a MusicBrainz id waiting to queue.")
+        return {"found": 0, "notOnArchive": 0, "upgraded": 0, "deferred": 0, "bytes": 0}
+    log(f"Checking Cover Art Archive for the top {len(fetch)} uncovered album(s) (owned vinyl and most played first)…")
+    result = _fetch_pending_covers(conn, fetch, deferred=deferred, log=log, progress=progress, cancelled=cancelled)
+    log(f"Done — {result['found']} cover(s) queued for Inbox › Covers, {result['notOnArchive']} not on the Cover Art Archive.")
+    return result
+
+
 def run(conn, since_scrobble: int, after_run: int | None = None, limit: int = 40) -> dict:
     albums = played_albums(conn, since_scrobble)
     open_items = {r[0] for r in conn.execute("SELECT entity_id FROM import_events WHERE kind = 'new_cover' AND reviewed_at IS NULL")}
@@ -73,45 +160,7 @@ def run(conn, since_scrobble: int, after_run: int | None = None, limit: int = 40
     upgrade = [(a, p) for a in albums if a["mbid"] and a["playsBefore"] < covers.FULL_SIZE_PLAYS <= a["plays"] and not a["vinyl"]
                for p in [small_file(a)] if p]
 
-    result = {"found": 0, "notOnArchive": 0, "upgraded": 0, "deferred": deferred, "bytes": 0}
-    if not fetch and not upgrade:
-        return result
-
-    run_id = import_run(conn, after_run)
-    for a in fetch:
-        size = covers.wanted_size(a["plays"], a["vinyl"])
-        content = covers.caa_front(a["mbid"], size)
-        if content:
-            covers.save_pending(a["id"], content)
-            conn.execute("INSERT INTO import_events (run_id, kind, entity_type, entity_id, detail_json) VALUES (?, 'new_cover', 'cover', ?, ?)",
-                         (run_id, a["id"], json.dumps({"mbid": a["mbid"], "size": size, "bytes": len(content)})))
-            result["found"] += 1
-            result["bytes"] += len(content)
-        else:
-            conn.execute("UPDATE albums SET cover_status = 'none', cover_updated_at = datetime('now') WHERE id = ? AND cover_status IS NULL", (a["id"],))
-            result["notOnArchive"] += 1
-        conn.commit()
-        time.sleep(PAUSE)
-    for a, path in upgrade:
-        content = covers.caa_front(a["mbid"], covers.FULL)
-        if content and len(content) > path.stat().st_size:
-            path.write_bytes(content)
-            if path.parent == covers.COVERS_DIR:
-                conn.execute("UPDATE albums SET cover_updated_at = datetime('now') WHERE id = ?", (a["id"],))
-                conn.commit()
-            result["upgraded"] += 1
-        time.sleep(PAUSE)
-
-    # on the run's own summary, so the Inbox's Runs table shows it beside the scrobbles
-    row = conn.execute("SELECT summary_json FROM import_runs WHERE id = ?", (run_id,)).fetchone()
-    summary = json.loads(row[0] or "{}") if row else {}
-    summary["covers"] = result
-    if result["found"]:
-        events = summary.setdefault("events", {})
-        events["new_cover"] = events.get("new_cover", 0) + result["found"]
-    conn.execute("UPDATE import_runs SET summary_json = ? WHERE id = ?", (json.dumps(summary), run_id))
-    conn.commit()
-    return result
+    return _fetch_pending_covers(conn, fetch, upgrade=upgrade, after_run=after_run, deferred=deferred)
 
 
 def main() -> None:

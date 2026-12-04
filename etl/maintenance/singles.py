@@ -57,31 +57,61 @@ def _track(title: str) -> tuple[str, frozenset]:
 RECORDING_RGS = "search:recording-rgs:"   # + artist mbid + ":" + lowercased title (mbcache.recording_release_groups_key)
 
 
+def _chunks(items: list, size: int = 800):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
 def _recording_rgs(c, artist_mbids: set[str]) -> dict[tuple[str, str], list[dict]]:
     """(artist mbid, lowercased title) -> the release groups MusicBrainz has that recording on, for
     whatever is cached."""
+    if not artist_mbids:
+        return {}
     out = {}
-    for key, payload in c.execute("SELECT key, payload_json FROM mb_cache WHERE key LIKE ?", (RECORDING_RGS + "%",)):
-        mbid, _, title = key[len(RECORDING_RGS):].partition(":")
-        if mbid in artist_mbids:
-            try:
-                out[(mbid, title)] = json.loads(payload) or []
-            except ValueError:
-                continue
+    queries = (
+        [(f"{RECORDING_RGS}{m}:*",) for m in sorted(artist_mbids)]
+        if len(artist_mbids) <= 20
+        else [(RECORDING_RGS + "*",)]
+    )
+    for params in queries:
+        for key, payload in c.execute("SELECT key, payload_json FROM mb_cache WHERE key GLOB ?", params):
+            mbid, _, title = key[len(RECORDING_RGS):].partition(":")
+            if mbid in artist_mbids:
+                try:
+                    out[(mbid, title)] = json.loads(payload) or []
+                except ValueError:
+                    continue
     return out
 
 
-def _mb_types(c) -> dict[str, tuple[str | None, list]]:
+def _mb_types(
+    c,
+    *,
+    album_mbids: set[str] | None = None,
+    artist_mbids: set[str] | None = None,
+) -> dict[str, tuple[str | None, list]]:
     """release-group mbid -> (primaryType, secondaryTypes), from whatever MusicBrainz data is cached."""
     out = {}
-    for key, payload in c.execute("SELECT key, payload_json FROM mb_cache WHERE key LIKE 'browse:release-groups:%' OR key LIKE 'lookup:release-group:%'"):
+
+    def ingest(payload: str) -> None:
         try:
             data = json.loads(payload)
         except ValueError:
-            continue
+            return
         for rg in data if isinstance(data, list) else [data] if isinstance(data, dict) else []:
             if rg and rg.get("mbid"):
                 out[rg["mbid"]] = (rg.get("primaryType"), rg.get("secondaryTypes") or [])
+
+    if album_mbids is not None or artist_mbids is not None:
+        for prefix, ids in (("browse:release-groups:", sorted(artist_mbids or ())), ("lookup:release-group:", sorted(album_mbids or ()))):
+            for chunk in _chunks([f"{prefix}{m}" for m in ids]):
+                for _k, payload in c.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(chunk)})", chunk):
+                    ingest(payload)
+        return out
+
+    for prefix in ("browse:release-groups:*", "lookup:release-group:*"):
+        for _k, payload in c.execute("SELECT key, payload_json FROM mb_cache WHERE key GLOB ?", (prefix,)):
+            ingest(payload)
     return out
 
 
@@ -133,8 +163,18 @@ def find_singles(c, artist_ids: list[int] | None = None, album_ids: list[int] | 
                 holds[albums[album_id]["artistId"]][k].add(album_id)
     # MusicBrainz's word for it (cached recording searches): release group -> this artist's albums
     mbids_of = artist_mbid_sets(c, artists)
-    rec_rgs = _recording_rgs(c, set().union(*mbids_of.values()) if mbids_of else set())
-    resolved = {k.split(":", 2)[2]: json.loads(p) for k, p in c.execute("SELECT key, payload_json FROM mb_cache WHERE key LIKE 'resolve:release-group:%'")} if rec_rgs else {}
+    all_artist_mbids = set().union(*mbids_of.values()) if mbids_of else set()
+    rec_rgs = _recording_rgs(c, all_artist_mbids)
+    album_mbids = sorted({a["mbid"] for a in albums.values() if a["mbid"]})
+    resolved = {}
+    if rec_rgs and album_mbids:
+        if artist_ids is not None:
+            for chunk in _chunks([f"resolve:release-group:{m}" for m in album_mbids]):
+                for k, p in c.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(chunk)})", chunk):
+                    resolved[k.split(":", 2)[2]] = json.loads(p)
+        else:
+            for k, p in c.execute("SELECT key, payload_json FROM mb_cache WHERE key GLOB 'resolve:release-group:*'"):
+                resolved[k.split(":", 2)[2]] = json.loads(p)
     rg_albums = defaultdict(set)
     for a in albums.values():
         if a["mbid"]:
@@ -151,8 +191,16 @@ def find_singles(c, artist_ids: list[int] | None = None, album_ids: list[int] | 
         mb_on[(artist, k)] = found
         holds[artist][k] |= found
 
-    vinyl = dict(c.execute("SELECT album_id, count(*) FROM vinyl_holdings GROUP BY album_id").fetchall())
-    mb = _mb_types(c)
+    if artist_ids is not None:
+        vinyl = {}
+        for chunk in _chunks(list(albums)):
+            for aid, n in c.execute(f"SELECT album_id, count(*) FROM vinyl_holdings WHERE album_id IN ({_in(chunk)}) GROUP BY album_id", chunk):
+                vinyl[aid] = n
+        scoped_mbids = {a["mbid"] for a in albums.values() if a["mbid"]} | {v for v in resolved.values() if isinstance(v, str)}
+        mb = _mb_types(c, album_mbids=scoped_mbids, artist_mbids=all_artist_mbids)
+    else:
+        vinyl = dict(c.execute("SELECT album_id, count(*) FROM vinyl_holdings GROUP BY album_id").fetchall())
+        mb = _mb_types(c)
     sizes = {a: max(len(filed.get(a, [])), len(listed.get(a, ()))) for a in set(filed) | set(listed)}
     dismissed = {(a, b) for a, b in c.execute("SELECT entity_id_a, entity_id_b FROM duplicate_dismissals WHERE entity_type = 'album'")}
 
@@ -270,8 +318,15 @@ def lookup_candidates(c, artist_ids: list[int] | None = None) -> list[dict]:
     for album_id, title in c.execute(f"""SELECT DISTINCT sc.album_id, s.title FROM scrobbles sc JOIN songs s ON s.id = sc.song_id
                                         WHERE sc.album_id IN ({_in(ids)})""", ids):
         tracks[album_id].add(title)
-    cached = {k for (k,) in c.execute("SELECT key FROM mb_cache WHERE key LIKE ?", (RECORDING_RGS + "%",))}
-    mb = _mb_types(c)
+    artist_mbids = {r[3] for r in rows if r[3]}
+    if artist_ids is not None and len(artist_mbids) <= 20:
+        cached = set()
+        for m in sorted(artist_mbids):
+            cached.update(k for (k,) in c.execute("SELECT key FROM mb_cache WHERE key GLOB ?", (f"{RECORDING_RGS}{m}:*",)))
+        mb = _mb_types(c, album_mbids={r[2] for r in rows if r[2]}, artist_mbids=artist_mbids)
+    else:
+        cached = {k for (k,) in c.execute("SELECT key FROM mb_cache WHERE key GLOB ?", (RECORDING_RGS + "*",))}
+        mb = _mb_types(c)
     out = []
     for aid, title, mbid, artist_mbid, plays in rows:
         mine = tracks.get(aid, set())

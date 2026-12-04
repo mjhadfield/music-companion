@@ -206,8 +206,10 @@ def api_rows() -> tuple[list[dict], set[str], list[str]]:
         notes = {int(n.get("field_id", 0)): n.get("value") or "" for n in inst.get("notes") or []}
         field = lambda name: notes.get(by_name.get(name.lower(), -1), "")  # noqa: E731 -- by name, not id
         labels = b.get("labels") or []
+        api_artists = [clean_artist_name(a.get("name", "")) for a in b.get("artists") or [] if clean_artist_name(a.get("name", ""))]
         rows.append({
             "artist": ", ".join(a.get("name", "") for a in b.get("artists") or []),
+            "artists": api_artists,
             "title": b.get("title") or "",
             "label": ", ".join(lb.get("name", "") for lb in labels),
             "catalog_number": ", ".join(lb.get("catno", "") for lb in labels),
@@ -247,124 +249,136 @@ def import_rows(rows: list[dict], compared: set[str], raws: list[str], source: s
     imported = 0
     skipped = 0
     flagged_changes = 0
+    run_error: str | None = None
 
-    for row, raw in zip(rows, raws):
-        # Always keep the raw row, regardless of whether we can parse it.
-        conn.execute("INSERT INTO staging_discogs_rows (raw_json) VALUES (?)", (raw,))
+    try:
+        for row, raw in zip(rows, raws):
+            # Keep every distinct raw snapshot once (skip exact duplicates across re-syncs).
+            if not dry_run and not conn.execute("SELECT 1 FROM staging_discogs_rows WHERE raw_json = ? LIMIT 1", (raw,)).fetchone():
+                conn.execute("INSERT INTO staging_discogs_rows (raw_json) VALUES (?)", (raw,))
 
-        raw_artist = (row.get("artist") or "").strip()
-        raw_title = (row.get("title") or "").strip()
-        if not raw_artist or not raw_title:
-            skipped += 1
-            continue
-
-        release_id = row.get("release_id")
-
-        if release_id is not None:
-            if release_id in seen_release_ids:
-                # a second copy of the same pressing: holdings are keyed by release id, so it can't be added
-                print(f"  ! {raw_artist} -- {raw_title}: a second copy of release {release_id} -- not imported (one row per pressing)")
-                skipped += 1
-                continue
-            seen_release_ids.add(release_id)
-            cols = ", ".join(DISCOGS_FIELDS)
-            existing = conn.execute(
-                f"SELECT id, raw_artist_text, raw_title_text, {cols} FROM vinyl_holdings WHERE discogs_release_id = ?",
-                (release_id,),
-            ).fetchone()
-            if existing:
-                current = dict(zip(DISCOGS_FIELDS, existing[3:]))
-                changes = {f: [current[f], row.get(f)] for f in DISCOGS_FIELDS
-                           if f in compared and _norm(current[f]) != _norm(row.get(f))}
-                raised = bool(changes) and _flag_once(conn, "holding_changed", existing[0], json.dumps({f: _norm(v[1]) for f, v in changes.items()}, sort_keys=True),
-                                                      {"changes": changes, "artist": existing[1], "title": existing[2], "releaseId": release_id})
-                if changes:
-                    report["changed"].append((existing[1], existing[2], changes, raised))
-                if raised:
-                    flagged_changes += 1
-                elif not changes:  # the export agrees with your copy again: an open item for it settles itself
-                    conn.execute("UPDATE import_events SET reviewed_at = datetime('now') WHERE kind = 'holding_changed' AND entity_type = 'vinyl' "
-                                 "AND entity_id = ? AND reviewed_at IS NULL", (existing[0],))
+            raw_artist = (row.get("artist") or "").strip()
+            raw_title = (row.get("title") or "").strip()
+            if not raw_artist or not raw_title:
                 skipped += 1
                 continue
 
-        artist_names = split_artist_credits(raw_artist)
-        if not artist_names:
-            skipped += 1
-            continue
-        artist_ids = [get_or_create_artist(conn, artist_cache, name, source="discogs") for name in artist_names]
-        year = parse_year(row.get("released") or "")  # THIS pressing's year
-        fmt_tokens = {t.strip() for part in (row.get("format") or "").split("+") for t in part.split(",")}
-        # A reissue's date is not the album's: a new album gets no year rather than the wrong one
-        # (maintenance > Vinyl fills in the original year from MusicBrainz, reviewed).
-        album_year = None if fmt_tokens & {"RE", "RP", "RM"} else year
-        album_id = get_or_create_album(conn, album_cache, artist_ids, raw_title, album_year, source="discogs")
+            release_id = row.get("release_id")
 
-        conn.execute(
-            """
-            INSERT INTO vinyl_holdings (
-                album_id, discogs_release_id, catalog_number, label, format,
-                media_condition, sleeve_condition, date_added, rating, notes,
-                raw_artist_text, raw_title_text, pressing_year
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                album_id,
-                release_id,
-                row.get("catalog_number") or "",
-                row.get("label") or "",
-                row.get("format") or "",
-                row.get("media_condition") or "",
-                row.get("sleeve_condition") or "",
-                row.get("date_added") or "",
-                row.get("rating"),
-                row.get("notes") or "",
-                raw_artist,
-                raw_title,
-                year,  # this pressing's year (the album's original year is reviewed in maintenance)
-            ),
-        )
-        holding_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        album_title = conn.execute("SELECT title FROM albums WHERE id = ?", (album_id,)).fetchone()[0]
-        record_event(conn, "new_holding", "vinyl", holding_id, {"artist": raw_artist, "title": raw_title, "releaseId": release_id,
-                                                                "albumId": album_id, "albumTitle": album_title, "newAlbum": album_id > max_album,
-                                                                "format": row.get("format") or ""})
-        report["new"].append((raw_artist, raw_title, row.get("format") or ""))
-        imported += 1
+            if release_id is not None:
+                if release_id in seen_release_ids:
+                    # a second copy of the same pressing: holdings are keyed by release id, so it can't be added
+                    print(f"  ! {raw_artist} -- {raw_title}: a second copy of release {release_id} -- not imported (one row per pressing)")
+                    skipped += 1
+                    continue
+                seen_release_ids.add(release_id)
+                cols = ", ".join(DISCOGS_FIELDS)
+                existing = conn.execute(
+                    f"SELECT id, raw_artist_text, raw_title_text, {cols} FROM vinyl_holdings WHERE discogs_release_id = ?",
+                    (release_id,),
+                ).fetchone()
+                if existing:
+                    current = dict(zip(DISCOGS_FIELDS, existing[3:]))
+                    changes = {f: [current[f], row.get(f)] for f in DISCOGS_FIELDS
+                               if f in compared and _norm(current[f]) != _norm(row.get(f))}
+                    raised = bool(changes) and _flag_once(conn, "holding_changed", existing[0], json.dumps({f: _norm(v[1]) for f, v in changes.items()}, sort_keys=True),
+                                                          {"changes": changes, "artist": existing[1], "title": existing[2], "releaseId": release_id})
+                    if changes:
+                        report["changed"].append((existing[1], existing[2], changes, raised))
+                    if raised:
+                        flagged_changes += 1
+                    elif not changes:  # the export agrees with your copy again: an open item for it settles itself
+                        conn.execute("UPDATE import_events SET reviewed_at = datetime('now') WHERE kind = 'holding_changed' AND entity_type = 'vinyl' "
+                                     "AND entity_id = ? AND reviewed_at IS NULL", (existing[0],))
+                    skipped += 1
+                    continue
 
-    # Records you have that the export no longer lists. Only when the export carries release ids at all
-    # (an export without them would make everything look missing).
-    missing = 0
-    if seen_release_ids:
-        for hid, rid, artist, title in conn.execute(
-                "SELECT id, discogs_release_id, raw_artist_text, raw_title_text FROM vinyl_holdings WHERE discogs_release_id IS NOT NULL").fetchall():
-            if rid not in seen_release_ids:
-                report["missing"].append((artist, title))
-                missing += _flag_once(conn, "holding_missing", hid, "missing", {"artist": artist, "title": title, "releaseId": rid})
-            else:  # back in the export: an open "missing" item settles itself
-                conn.execute("UPDATE import_events SET reviewed_at = datetime('now') WHERE kind = 'holding_missing' AND entity_type = 'vinyl' "
-                             "AND entity_id = ? AND reviewed_at IS NULL", (hid,))
+            artist_names = row.get("artists") or split_artist_credits(raw_artist)
+            if not artist_names:
+                skipped += 1
+                continue
+            artist_ids = [get_or_create_artist(conn, artist_cache, name, source="discogs") for name in artist_names]
+            year = parse_year(row.get("released") or "")  # THIS pressing's year
+            fmt_tokens = {t.strip() for part in (row.get("format") or "").split("+") for t in part.split(",")}
+            # A reissue's date is not the album's: a new album gets no year rather than the wrong one
+            # (maintenance > Vinyl fills in the original year from MusicBrainz, reviewed).
+            album_year = None if fmt_tokens & {"RE", "RP", "RM"} else year
+            album_id = get_or_create_album(conn, album_cache, artist_ids, raw_title, album_year, source="discogs")
 
-    if dry_run:
-        conn.rollback()
+            conn.execute(
+                """
+                INSERT INTO vinyl_holdings (
+                    album_id, discogs_release_id, catalog_number, label, format,
+                    media_condition, sleeve_condition, date_added, rating, notes,
+                    raw_artist_text, raw_title_text, pressing_year
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    album_id,
+                    release_id,
+                    row.get("catalog_number") or "",
+                    row.get("label") or "",
+                    row.get("format") or "",
+                    row.get("media_condition") or "",
+                    row.get("sleeve_condition") or "",
+                    row.get("date_added") or "",
+                    row.get("rating"),
+                    row.get("notes") or "",
+                    raw_artist,
+                    raw_title,
+                    year,  # this pressing's year (the album's original year is reviewed in maintenance)
+                ),
+            )
+            holding_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            album_title = conn.execute("SELECT title FROM albums WHERE id = ?", (album_id,)).fetchone()[0]
+            record_event(conn, "new_holding", "vinyl", holding_id, {"artist": raw_artist, "title": raw_title, "releaseId": release_id,
+                                                                    "albumId": album_id, "albumTitle": album_title, "newAlbum": album_id > max_album,
+                                                                    "format": row.get("format") or ""})
+            report["new"].append((raw_artist, raw_title, row.get("format") or ""))
+            imported += 1
+
+        # Records you have that the export no longer lists. Only when the export carries release ids at all
+        # (an export without them would make everything look missing).
+        missing = 0
+        if seen_release_ids:
+            for hid, rid, artist, title in conn.execute(
+                    "SELECT id, discogs_release_id, raw_artist_text, raw_title_text FROM vinyl_holdings WHERE discogs_release_id IS NOT NULL").fetchall():
+                if rid not in seen_release_ids:
+                    report["missing"].append((artist, title))
+                    missing += _flag_once(conn, "holding_missing", hid, "missing", {"artist": artist, "title": title, "releaseId": rid})
+                else:  # back in the export: an open "missing" item settles itself
+                    conn.execute("UPDATE import_events SET reviewed_at = datetime('now') WHERE kind = 'holding_missing' AND entity_type = 'vinyl' "
+                                 "AND entity_id = ? AND reviewed_at IS NULL", (hid,))
+
+        if dry_run:
+            conn.rollback()
+            to_review = [c for c in report["changed"] if c[3]]
+            print(f"Dry run -- nothing written. {len(report['new'])} new, {len(to_review)} changed to review, {len(report['missing'])} missing"
+                  f" ({len(report['changed']) - len(to_review)} more differ but you've already decided on them in the Inbox).")
+            for artist, title, fmt in report["new"]:
+                print(f"  + new: {artist} -- {title} [{fmt}]")
+            for artist, title, changes, raised in report["changed"]:
+                print(f"  {'~ changed' if raised else '  decided'}: {artist} -- {title}: " + "; ".join(f"{f} {_norm(a)!r} -> {_norm(b)!r}" for f, (a, b) in changes.items()))
+            for artist, title in report["missing"]:
+                print(f"  - not in the collection: {artist} -- {title}")
+            return
+
+        summary = {"imported": imported, "duplicates": skipped - flagged_changes, "changedOnDiscogs": flagged_changes, "missingFromExport": missing}
+        if run_id is not None:
+            summary["events"] = dict(conn.execute("SELECT kind, count(*) FROM import_events WHERE run_id = ? GROUP BY kind", (run_id,)).fetchall())
+        conn.commit()
+    except Exception as exc:
+        run_error = str(exc)
+        raise
+    finally:
+        if not dry_run and run_id is not None:
+            fin = {"imported": imported, "duplicates": skipped - flagged_changes, "changedOnDiscogs": flagged_changes}
+            if run_error:
+                fin["error"] = run_error
+            else:
+                fin = summary
+            finish_import_run(conn, fin)
         conn.close()
-        to_review = [c for c in report["changed"] if c[3]]
-        print(f"Dry run -- nothing written. {len(report['new'])} new, {len(to_review)} changed to review, {len(report['missing'])} missing"
-              f" ({len(report['changed']) - len(to_review)} more differ but you've already decided on them in the Inbox).")
-        for artist, title, fmt in report["new"]:
-            print(f"  + new: {artist} -- {title} [{fmt}]")
-        for artist, title, changes, raised in report["changed"]:
-            print(f"  {'~ changed' if raised else '  decided'}: {artist} -- {title}: " + "; ".join(f"{f} {_norm(a)!r} -> {_norm(b)!r}" for f, (a, b) in changes.items()))
-        for artist, title in report["missing"]:
-            print(f"  - not in the collection: {artist} -- {title}")
-        return
-
-    summary = {"imported": imported, "duplicates": skipped - flagged_changes, "changedOnDiscogs": flagged_changes, "missingFromExport": missing}
-    if run_id is not None:
-        summary["events"] = dict(conn.execute("SELECT kind, count(*) FROM import_events WHERE run_id = ? GROUP BY kind", (run_id,)).fetchall())
-    conn.commit()
-    finish_import_run(conn, summary)
-    conn.close()
     print(f"Imported {imported} vinyl holdings, skipped {skipped} (already in the collection / blank rows).")
     if flagged_changes:
         print(f"{flagged_changes} record(s) changed on Discogs (grades, notes, rating...) -- review in maintenance > Inbox > Vinyl.")

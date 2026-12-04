@@ -74,10 +74,27 @@ def pending_counts(c) -> dict:
     return counts
 
 
-@route("GET", "/api/imports/summary")
-def summary(req):
+def _has_stale(c) -> bool:
+    for et, table in {**TABLE, "vinyl": "vinyl_holdings"}.items():
+        if c.execute(f"SELECT 1 FROM import_events WHERE reviewed_at IS NULL AND entity_type = ? "
+                     f"AND entity_id IS NOT NULL AND entity_id NOT IN (SELECT id FROM {table}) LIMIT 1", (et,)).fetchone():
+            return True
+    return c.execute("""SELECT 1 FROM import_events e LEFT JOIN albums al ON al.id = e.entity_id
+                        WHERE e.reviewed_at IS NULL AND e.entity_type = 'cover'
+                          AND (al.id IS NULL OR al.cover_status IS NOT NULL) LIMIT 1""").fetchone() is not None
+
+
+def _ensure_settled():
+    with read_conn() as c:
+        if not _has_stale(c):
+            return
     with write_tx() as c:
         settle_gone(c)
+
+
+@route("GET", "/api/imports/summary")
+def summary(req):
+    _ensure_settled()
     with read_conn() as c:
         runs = c.execute("SELECT r.id, r.source, r.started_at, r.finished_at, r.summary_json, "
                          "(SELECT count(*) FROM import_events e WHERE e.run_id = r.id AND e.reviewed_at IS NULL) "
@@ -198,7 +215,8 @@ def _single_hints(c, items) -> None:
     new = {it["entityId"]: it for it in items if it["kind"] == "new_album" and it["entity"]}
     if not new:
         return
-    for x in singles.find_singles(c, album_ids=list(new)):
+    artist_ids = sorted({it["entity"]["artistId"] for it in new.values()})
+    for x in singles.find_singles(c, artist_ids=artist_ids, album_ids=list(new)):
         if x["kind"] != "fold":                                        # a single with B-sides is a release of its own
             continue
         new[x["singleId"]]["single"] = {"albumId": x["target"]["albumId"], "title": x["target"]["title"], "artistId": x["artistId"]}
@@ -282,8 +300,7 @@ def inbox(req):
     if tab not in TABS:
         raise ApiError("unknown tab", 404)
     reviewed = req.str("reviewed") == "1"
-    with write_tx() as c:
-        settle_gone(c)
+    _ensure_settled()
     with read_conn() as c:
         rows = c.execute(
             f"SELECT e.id, e.run_id, r.source, e.kind, e.entity_type, e.entity_id, e.detail_json, e.created_at, e.reviewed_at "
@@ -350,25 +367,36 @@ def accept(req):
     ids = [int(i) for i in (req.body.get("ids") or [])]
     if not ids:
         raise ApiError("ids is required")
-    undo, applied, placed = [], 0, 0
-    with write_tx() as c:
-        rows = c.execute(f"SELECT id, kind, entity_id, detail_json FROM import_events WHERE reviewed_at IS NULL AND id IN ({_in(ids)})", ids).fetchall()
-        for event_id, kind, entity_id, detail in rows:
-            if kind == "holding_changed":
-                changes = {f: v[1] for f, v in json.loads(detail).get("changes", {}).items()}
-                if changes:
-                    edit = merge.edit_entity(c, "vinyl", entity_id, changes, "Discogs import: changed on Discogs")
-                    if edit["editId"]:
-                        undo.append({"kind": "edit", "id": edit["editId"]})
-                        applied += 1
-            elif kind == "new_cover":
-                if covers.accept_pending(c, entity_id):
-                    undo.append({"kind": "cover", "id": entity_id})
-                    placed += 1
-        settled = [r[0] for r in rows]
-        if settled:
-            c.execute(f"UPDATE import_events SET reviewed_at = datetime('now') WHERE id IN ({_in(settled)})", settled)
-            undo.append({"kind": "inbox", "id": settled})
+    undo, applied, placed, moved_covers = [], 0, 0, []
+    try:
+        with write_tx() as c:
+            rows = c.execute(f"SELECT id, kind, entity_id, detail_json FROM import_events WHERE reviewed_at IS NULL AND id IN ({_in(ids)})", ids).fetchall()
+            # Apply DB-only holding edits first so a validation failure never leaves cover files moved on disk.
+            for event_id, kind, entity_id, detail in rows:
+                if kind == "holding_changed":
+                    changes = {f: v[1] for f, v in json.loads(detail).get("changes", {}).items()}
+                    if changes:
+                        edit = merge.edit_entity(c, "vinyl", entity_id, changes, "Discogs import: changed on Discogs")
+                        if edit["editId"]:
+                            undo.append({"kind": "edit", "id": edit["editId"]})
+                            applied += 1
+            for event_id, kind, entity_id, detail in rows:
+                if kind == "new_cover":
+                    if covers.accept_pending(c, entity_id):
+                        moved_covers.append(entity_id)
+                        undo.append({"kind": "cover", "id": entity_id})
+                        placed += 1
+            settled = [r[0] for r in rows]
+            if settled:
+                c.execute(f"UPDATE import_events SET reviewed_at = datetime('now') WHERE id IN ({_in(settled)})", settled)
+                undo.append({"kind": "inbox", "id": settled})
+    except Exception:
+        for album_id in moved_covers:
+            src = covers.COVERS_DIR / f"{int(album_id)}.jpg"
+            if src.is_file():
+                covers.PENDING_DIR.mkdir(parents=True, exist_ok=True)
+                src.replace(covers.pending_path(album_id))
+        raise
     return {"reviewed": len(settled), "applied": applied, "covers": placed, "undo": {"kind": "batch", "id": undo}}
 
 
@@ -581,56 +609,61 @@ def artist_id_evidence(req):
     artist of a song covered) that carried it, from the raw import rows. Plus both ids as MusicBrainz
     describes them -- a lookup each, cached, through the paced client."""
     event_id = req.int("eventId", required=True)
+    sides_only = req.str("sidesOnly") == "1"
     with read_conn() as c:
         artist_id, d, _ = _open_same(c, event_id)
         me = c.execute("SELECT name, mbid FROM artists WHERE id = ?", (artist_id,)).fetchone()
         if not me:
             raise ApiError("that artist has since been merged or removed", 404)
         mbid = d["mbid"]
-        plays, seen = [], set()
-        if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'staging_listenbrainz_rows'").fetchone():
-            for raw in c.execute("SELECT raw_json FROM staging_listenbrainz_rows WHERE instr(raw_json, ?) > 0 ORDER BY id DESC", (mbid,)):
+        plays, gigs, your_plays = [], [], 0
+        if not sides_only:
+            seen = set()
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'staging_listenbrainz_rows'").fetchone():
+                for raw in c.execute("SELECT raw_json FROM staging_listenbrainz_rows WHERE instr(raw_json, ?) > 0 ORDER BY id DESC", (mbid,)):
+                    r = json.loads(raw[0])
+                    tm = r.get("track_metadata") or {}
+                    ai = tm.get("additional_info") or {}
+                    mm = tm.get("mbid_mapping") or {}
+                    ambids = (ai.get("artist_mbids") or []) or (mm.get("artist_mbids") or [])
+                    uts = r.get("listened_at")
+                    if (ambids[0] if ambids else None) != mbid or not uts or ("lb", uts) in seen:
+                        continue
+                    seen.add(("lb", uts))
+                    plays.append({"uts": int(uts), "track": tm.get("track_name"), "album": tm.get("release_name") or None})
+            for raw in c.execute("SELECT raw_json FROM staging_lastfm_rows WHERE instr(raw_json, ?) > 0 ORDER BY id DESC", (mbid,)):
                 r = json.loads(raw[0])
-                tm = r.get("track_metadata") or {}
-                ai = tm.get("additional_info") or {}
-                mm = tm.get("mbid_mapping") or {}
-                ambids = (ai.get("artist_mbids") or []) or (mm.get("artist_mbids") or [])
-                uts = r.get("listened_at")
-                if (ambids[0] if ambids else None) != mbid or not uts or ("lb", uts) in seen:
+                uts = (r.get("date") or {}).get("uts")
+                if (r.get("artist") or {}).get("mbid") != mbid or not uts or ("lfm", uts) in seen:
                     continue
-                seen.add(("lb", uts))
-                plays.append({"uts": int(uts), "track": tm.get("track_name"), "album": tm.get("release_name") or None})
-        for raw in c.execute("SELECT raw_json FROM staging_lastfm_rows WHERE instr(raw_json, ?) > 0 ORDER BY id DESC", (mbid,)):
-            r = json.loads(raw[0])
-            uts = (r.get("date") or {}).get("uts")
-            if (r.get("artist") or {}).get("mbid") != mbid or not uts or ("lfm", uts) in seen:
-                continue
-            seen.add(("lfm", uts))
-            plays.append({"uts": int(uts), "track": r.get("name"), "album": (r.get("album") or {}).get("#text") or None})
-        plays.sort(key=lambda p: -p["uts"])
-        gigs, seen = [], set()
-        for raw in c.execute("SELECT raw_json FROM staging_setlistfm_rows WHERE instr(raw_json, ?) > 0 ORDER BY id DESC", (mbid,)):
-            r = json.loads(raw[0])
-            if r.get("id") in seen:
-                continue
-            seen.add(r.get("id"))
-            headliner = (r.get("artist") or {}).get("mbid") == mbid
-            songs, as_named = [], None
-            for st in ((r.get("sets") or {}).get("set") or []):
-                for song in st.get("song") or []:
-                    cover = song.get("cover") or {}
-                    if cover.get("mbid") == mbid:
-                        songs.append(song.get("name") + (" (tape)" if song.get("tape") else ""))
-                        as_named = as_named or cover.get("disambiguation")
-            if not headliner and not songs:
-                continue
-            dd, mm, yy = (r.get("eventDate") or "--").split("-")
-            venue = r.get("venue") or {}
-            gigs.append({"date": f"{yy}-{mm}-{dd}", "headliner": (r.get("artist") or {}).get("name"), "asHeadliner": headliner,
-                         "songs": songs, "venue": venue.get("name"), "city": (venue.get("city") or {}).get("name"),
-                         "url": r.get("url"), "setlistfmSays": (r.get("artist") or {}).get("disambiguation") if headliner else as_named})
-        gigs.sort(key=lambda g: g["date"], reverse=True)
-        your_plays = c.execute("SELECT count(*) FROM scrobbles WHERE artist_id = ?", (artist_id,)).fetchone()[0]
+                seen.add(("lfm", uts))
+                plays.append({"uts": int(uts), "track": r.get("name"), "album": (r.get("album") or {}).get("#text") or None})
+            plays.sort(key=lambda p: -p["uts"])
+            seen = set()
+            for raw in c.execute("SELECT raw_json FROM staging_setlistfm_rows WHERE instr(raw_json, ?) > 0 ORDER BY id DESC", (mbid,)):
+                r = json.loads(raw[0])
+                if r.get("id") in seen:
+                    continue
+                seen.add(r.get("id"))
+                headliner = (r.get("artist") or {}).get("mbid") == mbid
+                songs, as_named = [], None
+                for st in ((r.get("sets") or {}).get("set") or []):
+                    for song in st.get("song") or []:
+                        cover = song.get("cover") or {}
+                        if cover.get("mbid") == mbid:
+                            songs.append(song.get("name") + (" (tape)" if song.get("tape") else ""))
+                            as_named = as_named or cover.get("disambiguation")
+                if not headliner and not songs:
+                    continue
+                raw_date = r.get("eventDate") or ""
+                dparts = raw_date.split("-")
+                date_str = f"{dparts[2]}-{dparts[1]}-{dparts[0]}" if len(dparts) == 3 else raw_date
+                venue = r.get("venue") or {}
+                gigs.append({"date": date_str, "headliner": (r.get("artist") or {}).get("name"), "asHeadliner": headliner,
+                             "songs": songs, "venue": venue.get("name"), "city": (venue.get("city") or {}).get("name"),
+                             "url": r.get("url"), "setlistfmSays": (r.get("artist") or {}).get("disambiguation") if headliner else as_named})
+            gigs.sort(key=lambda g: g["date"], reverse=True)
+            your_plays = c.execute("SELECT count(*) FROM scrobbles WHERE artist_id = ?", (artist_id,)).fetchone()[0]
     sides = {}
     for side, m in (("theirs", mbid), ("yours", me[1])):
         try:
@@ -638,6 +671,8 @@ def artist_id_evidence(req):
             sides[side] = _mb_artist_view(a) if a else None
         except Exception:   # MusicBrainz unreachable: the plays still help
             sides[side] = _mb_artist_cached(m)
+    if sides_only:
+        return {**sides, "artistName": me[0]}
     return {**sides, "artistName": me[0], "yourPlays": your_plays, "playCount": len(plays), "plays": plays[:EVIDENCE_LIMIT], "gigs": gigs}
 
 

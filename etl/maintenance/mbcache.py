@@ -21,7 +21,8 @@ stats = {"hits": 0, "misses": 0}
 _stats_lock = threading.Lock()
 
 
-def _cached(key: str, kind: str, fetch):
+def _peek_fresh(key: str, kind: str) -> tuple[bool, object]:
+    """Read an unexpired entry from mb_cache without fetching -> (hit, payload)."""
     conn = db_connect()
     try:
         row = conn.execute(
@@ -33,7 +34,14 @@ def _cached(key: str, kind: str, fetch):
     if row:
         with _stats_lock:
             stats["hits"] += 1
-        return json.loads(row[0])
+        return True, json.loads(row[0])
+    return False, None
+
+
+def _cached(key: str, kind: str, fetch):
+    hit, payload = _peek_fresh(key, kind)
+    if hit:
+        return payload
 
     with _stats_lock:
         stats["misses"] += 1
@@ -110,8 +118,14 @@ def discogs_master_groups(master_id: int):
 
 
 def discogs_release_details(release_id: int):
-    """Discogs' own API (not MusicBrainz) -- cached in the same table, same expiry rules."""
-    return _cached(f"lookup:discogs-api:{int(release_id)}", "lookup", lambda: discogs_api.release(release_id))
+    """Discogs' own API (not MusicBrainz) -- prefers the full entry and only falls back to
+    legacy lookup:discogs-api keys so every release caches once."""
+    rid = int(release_id)
+    for key in (f"lookup:discogs-full:{rid}", f"lookup:discogs-api:{rid}"):
+        hit, payload = _peek_fresh(key, "lookup")
+        if hit:
+            return payload
+    return discogs_release_full(rid)
 
 
 def release_group_genres(rg_mbid: str):
@@ -133,17 +147,34 @@ def artist_release_group_genres(artist_mbid: str):
 
 
 def discogs_release_images(release_id: int):
-    """A Discogs release's photos -> [{type, uri, uri150, width, height}] (one throttled request,
-    then cached; the older discogs-full entries were cached before images were kept)."""
-    def fetch():
-        d = discogs_api.release(release_id)
-        return {"images": (d or {}).get("images") or []}
-    return _cached(f"lookup:discogs-images:{int(release_id)}", "lookup", fetch)["images"]
+    """A Discogs release's photos -> [{type, uri, uri150, width, height}]. Reuses the cached
+    full release when it already carries `images`, falling back to legacy lookup:discogs-images
+    entries, and otherwise refreshes lookup:discogs-full in one request."""
+    rid = int(release_id)
+    hit, full = _peek_fresh(f"lookup:discogs-full:{rid}", "lookup")
+    if hit and (full is None or "images" in full):
+        return (full or {}).get("images") or []
+    hit_img, img_payload = _peek_fresh(f"lookup:discogs-images:{rid}", "lookup")
+    if hit_img:
+        return (img_payload or {}).get("images") or []
+    with _stats_lock:
+        stats["misses"] += 1
+    payload = discogs_api.release(rid)
+    conn = db_connect()
+    try:
+        conn.execute(
+            "INSERT INTO mb_cache (key, payload_json, fetched_at) VALUES (?, ?, datetime('now')) "
+            "ON CONFLICT (key) DO UPDATE SET payload_json = excluded.payload_json, fetched_at = excluded.fetched_at",
+            (f"lookup:discogs-full:{rid}", json.dumps(payload)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return (payload or {}).get("images") or []
 
 
 def discogs_release_full(release_id: int):
-    """Discogs' full release (pressing detail, tracklist, styles) -- its own key: older
-    lookup:discogs-api entries hold only the few fields the vinyl checks needed."""
+    """Discogs' full release (pressing detail, tracklist, styles, images)."""
     return _cached(f"lookup:discogs-full:{int(release_id)}", "lookup", lambda: discogs_api.release(release_id))
 
 

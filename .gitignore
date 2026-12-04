@@ -56,8 +56,10 @@ data/.snapshots/
 data/covers/.pending/
 data/covers/.removed/
 
-# Ad-hoc SQL queries (explorer scratch work) -- personal, not part of the project.
+# Docs
 docs/queries/
+docs/tasks/
+docs/reviews/
 
 # agent instruction files: local only, never committed
 /AGENTS.md

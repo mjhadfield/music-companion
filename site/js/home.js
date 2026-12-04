@@ -223,16 +223,15 @@ function hpOverview() {
       years: showYears,
     };
 
-    const firsts = (col) => `SELECT ${col}, min(played_at) AS f FROM scrobbles GROUP BY ${col}`;
     const recent = "strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 days')";
     const artists = query(`
-      SELECT (SELECT count(*) FROM (${firsts("artist_id")}) WHERE f >= ${recent}) AS new30,
-        (SELECT count(DISTINCT artist_id) FROM scrobbles WHERE played_at >= ${recent}) AS played30`)[0];
-    artists.topEver = query(`SELECT ar.name FROM scrobbles s JOIN artists ar ON ar.id = s.artist_id GROUP BY ar.id ORDER BY count(*) DESC LIMIT 1`)[0]?.name;
+      WITH fa AS (SELECT artist_id, min(played_at) AS f, count(*) AS c FROM scrobbles GROUP BY artist_id)
+      SELECT
+        (SELECT count(*) FROM fa WHERE f >= ${recent}) AS new30,
+        (SELECT count(DISTINCT artist_id) FROM scrobbles WHERE played_at >= ${recent}) AS played30,
+        (SELECT ar.name FROM fa JOIN artists ar ON ar.id = fa.artist_id ORDER BY fa.c DESC LIMIT 1) AS topEver,
+        (SELECT ar.name FROM fa JOIN artists ar ON ar.id = fa.artist_id WHERE fa.f >= ${recent} ORDER BY fa.c DESC LIMIT 1) AS topNew`)[0];
     artists.top30 = query(`SELECT ar.name FROM scrobbles s JOIN artists ar ON ar.id = s.artist_id WHERE s.played_at >= ${recent} GROUP BY ar.id ORDER BY count(*) DESC LIMIT 1`)[0]?.name;
-    // the artist you discovered this month and played most
-    artists.topNew = query(`SELECT ar.name FROM scrobbles s JOIN (${firsts("artist_id")}) x ON x.artist_id = s.artist_id JOIN artists ar ON ar.id = s.artist_id
-                            WHERE x.f >= ${recent} GROUP BY ar.id ORDER BY count(*) DESC LIMIT 1`)[0]?.name;
     // what the last 30 days sounded like: each artist's main genre, weighted by plays
     artists.genres = hasTable("artist_genres") ? query(`
       WITH main AS (SELECT artist_id, genre_id FROM (SELECT artist_id, genre_id,
@@ -241,18 +240,21 @@ function hpOverview() {
       WHERE s.played_at >= ${recent} GROUP BY ge.id ORDER BY c DESC`) : [];
 
     const songs = query(`
-      SELECT (SELECT count(*) FROM (${firsts("song_id")}) WHERE f >= ${recent}) AS new30,
-        (SELECT count(DISTINCT song_id) FROM scrobbles WHERE played_at >= ${recent}) AS played30`)[0];
+      WITH fs AS (SELECT song_id, min(played_at) AS f, count(*) AS c FROM scrobbles WHERE song_id IS NOT NULL GROUP BY song_id)
+      SELECT
+        (SELECT count(*) FROM fs WHERE f >= ${recent}) AS new30,
+        (SELECT count(DISTINCT song_id) FROM scrobbles WHERE played_at >= ${recent}) AS played30,
+        (SELECT so.title FROM fs JOIN songs so ON so.id = fs.song_id ORDER BY fs.c DESC LIMIT 1) AS topEver,
+        (SELECT so.title FROM fs JOIN songs so ON so.id = fs.song_id WHERE fs.f >= ${recent} ORDER BY fs.c DESC LIMIT 1) AS topNew`)[0];
     // how familiar this month's listening was: each play is the nth time you'd heard that track
     const nth = Object.fromEntries(query(`
-      WITH n AS (SELECT played_at, row_number() OVER (PARTITION BY song_id ORDER BY played_at) AS k FROM scrobbles)
+      WITH recent_songs AS (SELECT DISTINCT song_id FROM scrobbles WHERE played_at >= ${recent} AND song_id IS NOT NULL),
+           n AS (SELECT s.played_at, row_number() OVER (PARTITION BY s.song_id ORDER BY s.played_at) AS k
+                 FROM scrobbles s WHERE s.song_id IN (SELECT song_id FROM recent_songs))
       SELECT CASE WHEN k = 1 THEN 'first' WHEN k <= 10 THEN 'early' WHEN k <= 49 THEN 'known' ELSE 'loved' END AS b, count(*) AS c
       FROM n WHERE played_at >= ${recent} GROUP BY b`).map((r) => [r.b, r.c]));
     songs.familiarity = [["First listens", nth.first || 0], ["2nd–10th play", nth.early || 0], ["11th–49th play", nth.known || 0], ["50th play or more", nth.loved || 0]];
-    songs.topEver = query(`SELECT so.title FROM scrobbles s JOIN songs so ON so.id = s.song_id GROUP BY so.id ORDER BY count(*) DESC LIMIT 1`)[0]?.title;
     songs.top30 = query(`SELECT so.title FROM scrobbles s JOIN songs so ON so.id = s.song_id WHERE s.played_at >= ${recent} GROUP BY so.id ORDER BY count(*) DESC LIMIT 1`)[0]?.title;
-    songs.topNew = query(`SELECT so.title FROM scrobbles s JOIN (${firsts("song_id")}) x ON x.song_id = s.song_id JOIN songs so ON so.id = s.song_id
-                          WHERE x.f >= ${recent} GROUP BY so.id ORDER BY count(*) DESC LIMIT 1`)[0]?.title;
     return { s, vinyl, live, artists, songs };
   });
 }
@@ -298,7 +300,7 @@ function hpTilesHtml(o) {
   const g = artists.genres;
   const gTotal = g.reduce((n, r) => n + r.c, 0);
   const gParts = g.slice(0, 4).map((r) => [genreName(r.name), r.c]).concat(g.length > 4 ? [["Other", g.slice(4).reduce((n, r) => n + r.c, 0)]] : []);
-  const lastShow = live.last ? new Date(live.last.event_date) : null;
+  const lastShow = live.last ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(live.last.event_date) ? `${live.last.event_date}T12:00:00` : live.last.event_date) : null;
   const tile = (cls, href, icon, num, name, mini, stats) => `
     <a class="hp-tile ${cls}" href="${href}">
       ${hpIcon(icon, "hp-tile-mark")}
@@ -413,10 +415,19 @@ function hpCountUp(host) {
 // ---- listening activity ------------------------------------------------
 function hpActivity(r) {
   return hpCached(`act:${r.key}`, () => {
-    const tz = hpTz();
     const [w, wp] = hpRangeWhere(r);
-    const fmt = { hour: "%Y-%m-%d %H", day: "%Y-%m-%d", month: "%Y-%m", year: "%Y" }[r.unit];
-    const counts = Object.fromEntries(query(`SELECT strftime('${fmt}', s.played_at, '${tz}') AS b, count(*) AS c FROM scrobbles s ${w} GROUP BY b`, wp).map((x) => [x.b, x.c]));
+    const playedRows = query(`SELECT s.played_at FROM scrobbles s ${w}`, wp);
+    const counts = {}, hours = {}, wd = {};
+    for (const row of playedRows) {
+      const d = new Date(hpMs(row.played_at));
+      const ym = `${d.getFullYear()}-${hpPad(d.getMonth() + 1)}`;
+      const ymd = `${ym}-${hpPad(d.getDate())}`;
+      const h = d.getHours();
+      const key = r.unit === "hour" ? `${ymd} ${hpPad(h)}` : r.unit === "day" ? ymd : r.unit === "month" ? ym : String(d.getFullYear());
+      counts[key] = (counts[key] || 0) + 1;
+      hours[h] = (hours[h] || 0) + 1;
+      if (r.unit !== "hour") wd[d.getDay()] = (wd[d.getDay()] || 0) + 1;
+    }
     const series = hpBuckets(r).map((b) => ({ ...b, value: counts[b.key] || 0 }));
 
     const k = query(`SELECT count(*) AS plays, count(DISTINCT s.artist_id) AS artists, count(DISTINCT s.song_id) AS songs FROM scrobbles s ${w}`, wp)[0];
@@ -424,14 +435,15 @@ function hpActivity(r) {
     k.perDay = hpAverage(k.plays, r.startIso, r.endIso, r.perHour);
     k.listened = listenTime(w, wp);                                // "≈ 41 h" of listening in the period
 
-    const hours = Object.fromEntries(query(`SELECT CAST(strftime('%H', s.played_at, '${tz}') AS INT) AS h, count(*) AS c FROM scrobbles s ${w} GROUP BY h`, wp).map((x) => [x.h, x.c]));
     // a single day has no weekly shape: use its week
-    let ww = w, wwp = wp;
     if (r.unit === "hour") {
       const s = hpBounds("week", hpOffsetFor("week", r.start));
-      [ww, wwp] = hpRangeWhere({ startIso: hpIso(s.start), endIso: hpIso(s.end) });
+      const [ww, wwp] = hpRangeWhere({ startIso: hpIso(s.start), endIso: hpIso(s.end) });
+      for (const row of query(`SELECT s.played_at FROM scrobbles s ${ww}`, wwp)) {
+        const d = new Date(hpMs(row.played_at));
+        wd[d.getDay()] = (wd[d.getDay()] || 0) + 1;
+      }
     }
-    const wd = Object.fromEntries(query(`SELECT CAST(strftime('%w', s.played_at, '${tz}') AS INT) AS d, count(*) AS c FROM scrobbles s ${ww} GROUP BY d`, wwp).map((x) => [x.d, x.c]));
     return {
       series, k,
       hours: Array.from({ length: 24 }, (_, h) => [`${hpPad(h)}:00`, hours[h] || 0]),
@@ -498,13 +510,35 @@ function hpActivityHtml(r) {
     </div>`;
 }
 
+function hpBucketBounds(unit, key) {
+  if (unit === "hour") {
+    const [ymd, hh] = key.split(" ");
+    const [y, m, d] = ymd.split("-").map(Number);
+    return [new Date(y, m - 1, d, Number(hh)), new Date(y, m - 1, d, Number(hh) + 1)];
+  }
+  if (unit === "day") {
+    const [y, m, d] = key.split("-").map(Number);
+    return [new Date(y, m - 1, d), new Date(y, m - 1, d + 1)];
+  }
+  if (unit === "month") {
+    const [y, m] = key.split("-").map(Number);
+    return [new Date(y, m - 1, 1), new Date(y, m, 1)];
+  }
+  const y = Number(key);
+  return [new Date(y, 0, 1), new Date(y + 1, 0, 1)];
+}
+
 function hpWireActivity(host, r) {
-  // a bar drills into Scrobbles, filtered to that bucket (in local time, like the bars)
+  // a bar drills into Scrobbles, filtered to that exact local bucket (DST-accurate)
   const g = { hour: "day", day: "month", month: "year", year: "all" }[r.unit];
   host.querySelectorAll(".hp-bar").forEach((b) => b.addEventListener("click", () => {
-    const bucket = r.unit === "hour" ? `${b.dataset.key}:00` : b.dataset.key;
+    const key = b.dataset.key;
+    const bucket = r.unit === "hour" ? `${key}:00` : key;
+    const [s, e] = hpBucketBounds(r.unit, key);
+    scrobblesState.range = null;
+    scrobblesState.q = "";
     scrobblesState.granularity = g;
-    scrobblesState.periodFilter = { key: bucket, label: humanBucketLabel(g, bucket), tz: hpTz() };
+    scrobblesState.periodFilter = { key: bucket, label: humanBucketLabel(g, bucket), since: hpIso(s), until: hpIso(e) };
     scrobblesState.page = 1;
     location.hash = "#/scrobbles";
   }));
@@ -518,16 +552,23 @@ function hpMost(kind, r) {
     let rows;
     if (kind === "artists") {
       rows = query(`SELECT ar.id, ar.name AS title, count(*) AS plays FROM scrobbles s JOIN artists ar ON ar.id = s.artist_id ${w} GROUP BY ar.id ORDER BY plays DESC LIMIT 10`, wp);
-      rows.forEach((x) => {
-        // the album of theirs you played most in this period: its title is the row's second line (every view's
-        // rows have the same two lines) and its cover the artist's picture
-        const top = query(`SELECT al.id, al.title, al.cover_status, al.cover_updated_at FROM scrobbles s JOIN albums al ON al.id = s.album_id
-                           WHERE s.artist_id = ? ${r.startIso ? "AND s.played_at >= ? AND s.played_at < ?" : ""} GROUP BY al.id ORDER BY count(*) DESC LIMIT 1`, [x.id, ...wp])[0];
-        // no cover for it: the cover of the album of theirs you play most of all
-        const c = top?.cover_status === "ok" ? top : query(`SELECT al.id, al.cover_updated_at FROM scrobbles s JOIN albums al ON al.id = s.album_id
-                         WHERE s.artist_id = ? AND al.cover_status = 'ok' GROUP BY al.id ORDER BY count(*) DESC LIMIT 1`, [x.id])[0];
-        Object.assign(x, { href: `#/artist/${x.id}`, sub: top ? `top album: ${top.title}` : "", cover: c?.id, ver: c?.cover_updated_at });
-      });
+      if (rows.length) {
+        const marks = rows.map(() => "?").join(",");
+        const topByArtist = {};
+        for (const a of query(`
+          SELECT s.artist_id, al.id, al.title, al.cover_status, al.cover_updated_at, count(*) AS c
+          FROM scrobbles s JOIN albums al ON al.id = s.album_id
+          WHERE s.artist_id IN (${marks}) ${r.startIso ? "AND s.played_at >= ? AND s.played_at < ?" : ""}
+          GROUP BY s.artist_id, al.id`, [...rows.map((x) => x.id), ...wp])) {
+          if (!topByArtist[a.artist_id] || a.c > topByArtist[a.artist_id].c) topByArtist[a.artist_id] = a;
+        }
+        const faces = artistFaces();
+        rows.forEach((x) => {
+          const top = topByArtist[x.id];
+          const c = top?.cover_status === "ok" ? { id: top.id, v: top.cover_updated_at } : faces[x.id];
+          Object.assign(x, { href: `#/artist/${x.id}`, sub: top ? `top album: ${top.title}` : "", cover: c?.id, ver: c?.v });
+        });
+      }
     } else if (kind === "albums") {
       rows = query(`SELECT al.id, al.title, ar.name AS sub, al.cover_status, al.cover_updated_at, count(*) AS plays
                     FROM scrobbles s JOIN albums al ON al.id = s.album_id JOIN artists ar ON ar.id = al.artist_id

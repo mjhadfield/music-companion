@@ -70,8 +70,8 @@ KIT_TYPES = {
 
 # ---- read-only query engine -----------------------------------------------------------------------------------
 
-ALLOWED_START = re.compile(r"^\s*(?:SELECT|WITH)\b", re.IGNORECASE)
-STRING_LITERAL = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")  # so a ';' *inside* a quoted value isn't mistaken for a second statement
+ALLOWED_START = re.compile(r"^(?:\s*(?:--[^\n]*|/\*[\s\S]*?\*/))*\s*(?:SELECT|WITH)\b", re.IGNORECASE)
+STRING_OR_COMMENT = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*[\s\S]*?\*/")
 
 
 def validate(sql: str) -> str | None:
@@ -82,7 +82,7 @@ def validate(sql: str) -> str | None:
     if not ALLOWED_START.match(stripped):
         return "Only SELECT (or WITH ... SELECT) queries are allowed here -- this is a read-only tool."
     body = stripped[:-1] if stripped.endswith(";") else stripped
-    if ";" in STRING_LITERAL.sub("''", body):
+    if ";" in STRING_OR_COMMENT.sub(" ", body):
         return "One query at a time, please (no semicolons inside the query)."
     return None
 
@@ -131,16 +131,16 @@ def get_schema() -> dict:
     con = sqlite3.connect(f"file:{DATA_DB}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
-        tables = [r["name"] for r in con.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        items = [(r["name"], r["type"] == "view") for r in con.execute(
+            "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name")]
         out = {}
-        for t in tables:
+        for t, is_view in items:
             columns = [{"name": r["name"], "type": r["type"] or "", "pk": bool(r["pk"]), "notnull": bool(r["notnull"])}
                        for r in con.execute(f"PRAGMA table_info({qi(t)})")]
-            foreign_keys = [{"from": r["from"], "table": r["table"], "to": r["to"]}
-                            for r in con.execute(f"PRAGMA foreign_key_list({qi(t)})")]
+            foreign_keys = [] if is_view else [{"from": r["from"], "table": r["table"], "to": r["to"]}
+                                                for r in con.execute(f"PRAGMA foreign_key_list({qi(t)})")]
             row_count = con.execute(f"SELECT COUNT(*) FROM {qi(t)}").fetchone()[0]
-            out[t] = {"columns": columns, "foreign_keys": foreign_keys, "row_count": row_count}
+            out[t] = {"columns": columns, "foreign_keys": foreign_keys, "row_count": row_count, "is_view": is_view}
         return out
     finally:
         con.close()

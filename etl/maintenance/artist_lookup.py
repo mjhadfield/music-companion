@@ -26,24 +26,34 @@ def _cached(conn, keys: list[str]) -> set[str]:
     return {k for (k,) in conn.execute(f"SELECT key FROM mb_cache WHERE key IN ({','.join('?' * len(keys))})", keys)}
 
 
-def todo(conn, artist_id: int) -> list[tuple[str, tuple]]:
+def todo(
+    conn,
+    artist_id: int,
+    *,
+    type_plan: dict[int, dict] | None = None,
+    mb_years_map: dict[str, int] | None = None,
+) -> list[tuple[str, tuple]]:
     """[(cache key, (what, args...))] still to fetch for this artist. Later steps lean on earlier ones,
     so after the discography browse run() asks again."""
     row = conn.execute("SELECT mbid FROM artists WHERE id = ?", (artist_id,)).fetchone()
     artist_mbid = row[0] if row else None
     out = []
-    yearless = album_years.plan(conn, artist_id)
-    have_year = {r["albumId"] for r in yearless}
-    types = {r["albumId"]: r for r in release_types.plan(conn, artist_id)}
     albums = conn.execute("""SELECT al.id, al.mbid, al.year, EXISTS (SELECT 1 FROM album_genres g WHERE g.album_id = al.id)
                              FROM albums al JOIN album_artists aa ON aa.album_id = al.id WHERE aa.artist_id = ? AND al.mbid IS NOT NULL""",
                           (artist_id,)).fetchall()
+    if mb_years_map is None:
+        yearless = album_years.plan(conn, artist_id)
+        have_year = {r["albumId"] for r in yearless}
+    else:
+        have_year = {aid for aid, mbid, year, _g in albums if not year and mbid in mb_years_map}
+    types = type_plan if type_plan is not None else {r["albumId"]: r for r in release_types.plan(conn, artist_id)}
     unanswered = [(aid, mbid) for aid, mbid, year, _g in albums
                   if (not year and aid not in have_year) or types.get(aid, {}).get("status") == "pending"]
     browse = f"browse:release-groups:{artist_mbid}"
-    if artist_mbid and unanswered:
+    browse_cached = bool(artist_mbid) and browse in _cached(conn, [browse])
+    if artist_mbid and unanswered and not browse_cached:
         out.append((browse, ("browse", artist_mbid)))
-    if not artist_mbid or browse in _cached(conn, [browse]):   # once browsed, what it didn't answer gets a lookup each
+    if not artist_mbid or browse_cached:   # once browsed, what it didn't answer gets a lookup each
         keys = [f"lookup:release-group:{mbid}" for _aid, mbid in unanswered]
         done = _cached(conn, keys)
         out += [(k, ("group", k.split(":", 2)[2])) for k in keys if k not in done]
@@ -99,6 +109,12 @@ def run(limit: int, log, progress, cancelled, artist_id: int | None = None) -> N
         conn.close()
 
 
-def pending(conn, artist_id: int) -> int:
-    return len(todo(conn, artist_id))
+def pending(
+    conn,
+    artist_id: int,
+    *,
+    type_plan: dict[int, dict] | None = None,
+    mb_years_map: dict[str, int] | None = None,
+) -> int:
+    return len(todo(conn, artist_id, type_plan=type_plan, mb_years_map=mb_years_map))
 

@@ -19,11 +19,31 @@ function albumsBase() {
     LEFT JOIN (SELECT album_id, count(*) AS plays, min(played_at) AS first, max(played_at) AS last FROM scrobbles WHERE album_id IS NOT NULL GROUP BY album_id) p ON p.album_id = al.id
     LEFT JOIN (SELECT album_id, count(*) AS n FROM vinyl_holdings GROUP BY album_id) v ON v.album_id = al.id
     WHERE p.plays > 0 OR v.n > 0`);
+  if (hasTable("album_parts")) {
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+    for (const part of query(`SELECT ap.album_id, count(*) AS plays, min(s.played_at) AS first, max(s.played_at) AS last
+                              FROM album_parts ap JOIN scrobbles s ON s.album_id = ap.part_album_id GROUP BY ap.album_id`)) {
+      const r = byId[part.album_id];
+      if (r) {
+        r.plays += part.plays;
+        if (!r.first || (part.first && part.first < r.first)) r.first = part.first;
+        if (!r.last || (part.last && part.last > r.last)) r.last = part.last;
+      }
+    }
+  }
+  const credits = {};
+  for (const c of query(`SELECT aa.album_id, ar.name FROM album_artists aa JOIN artists ar ON ar.id = aa.artist_id`)) {
+    (credits[c.album_id] ||= []).push(c.name);
+  }
   const genres = {};
   if (hasTable("album_genres")) {
     for (const g of query(`SELECT ag.album_id, ge.name FROM album_genres ag JOIN genres ge ON ge.id = ag.genre_id`)) (genres[g.album_id] ||= []).push(g.name);
   }
-  rows.forEach((r) => { r.genres = genres[r.id] || []; r.decade = r.year ? `${Math.floor(r.year / 10) * 10}s` : null; r.key = `${r.title} ${r.artist}`.toLowerCase(); });
+  rows.forEach((r) => {
+    r.genres = genres[r.id] || [];
+    r.decade = r.year ? `${Math.floor(r.year / 10) * 10}s` : null;
+    r.key = `${r.title} ${(credits[r.id] || [r.artist]).join(" ")}`.toLowerCase();
+  });
   Object.assign(albumsCache, { db, rows });
   return albumsCache;
 }
@@ -59,6 +79,14 @@ function renderAlbumsBrowse() {
   const move = charted ? chartMoves(shown, albumsBase().rows.filter((r) => pass(r)), W.start, win) : () => "";
   const hidden = st.win !== "all" && (st.genre || st.decade || q) ? albumsBase().rows.filter((r) => !r.p && pass(r)).length : 0;
 
+  const albumCard = (r) => `
+        <a class="al-card" href="#/album/${r.id}">${move(r)}
+          ${apCover(r.id, r.cover_status, r.cover_updated_at, r.title, "al-art")}
+          <b>${esc(r.title)}</b>
+          <span class="al-artist">${esc(r.artist)}</span>
+          <span class="al-meta">${[r.year, r.p ? `${apFmt(r.p)} ${r.p === 1 ? "play" : "plays"}${windowTail(st.win)}` : "not played"].filter(Boolean).join(" · ")}${r.vinyl ? ` <span class="vinyl-dot" title="On vinyl">●</span>` : ""}</span>
+        </a>`;
+
   app.classList.add("wide");
   app.innerHTML = `
     <div class="al">
@@ -82,13 +110,7 @@ function renderAlbumsBrowse() {
       </details>
       ${charted && shown.length ? windowLegend(win) : ""}
       ${windowHiddenNote(hidden, st.genre ? `${genreName(st.genre)} albums` : "albums", win, st)}
-      <div class="al-wall">${shown.slice(0, st.shown).map((r) => `
-        <a class="al-card" href="#/album/${r.id}">${move(r)}
-          ${apCover(r.id, r.cover_status, r.cover_updated_at, r.title, "al-art")}
-          <b>${esc(r.title)}</b>
-          <span class="al-artist">${esc(r.artist)}</span>
-          <span class="al-meta">${[r.year, r.p ? `${apFmt(r.p)} ${r.p === 1 ? "play" : "plays"}${windowTail(st.win)}` : "not played"].filter(Boolean).join(" · ")}${r.vinyl ? ` <span class="vinyl-dot" title="On vinyl">●</span>` : ""}</span>
-        </a>`).join("") || `<div class="empty">No albums match.</div>`}</div>
+      <div class="al-wall">${shown.slice(0, st.shown).map(albumCard).join("") || `<div class="empty">No albums match.</div>`}</div>
       ${shown.length > st.shown ? `<div class="al-more"><button class="coll-btn" data-act="show-more">Show ${Math.min(120, shown.length - st.shown)} more</button>
         <span class="subtle">showing ${apFmt(st.shown)} of ${apFmt(shown.length)}</span></div>` : ""}
     </div>`;
@@ -100,7 +122,12 @@ function renderAlbumsBrowse() {
   app.querySelectorAll("[data-decade]").forEach((b) => b.addEventListener("click", () => { st.decade = st.decade === b.dataset.decade ? null : b.dataset.decade; st.shown = 60; rerender(); }));
   app.querySelector("[data-act='all-genres']")?.addEventListener("click", () => { st.genre = null; rerender(); });
   app.querySelector("[data-act='more-genres']")?.addEventListener("click", () => { st.moreGenres = !st.moreGenres; rerender(); });
-  app.querySelector("[data-act='show-more']")?.addEventListener("click", () => { st.shown += 120; rerender(); });
+  app.querySelector("[data-act='show-more']")?.addEventListener("click", () => {
+    const prev = st.shown;
+    st.shown += 120;
+    app.querySelector(".al-wall").insertAdjacentHTML("beforeend", shown.slice(prev, st.shown).map(albumCard).join(""));
+    updateShowMore(st, shown.length, 120);
+  });
   document.getElementById("al-sort").addEventListener("change", (e) => { st.sort = e.target.value; st.shown = 60; rerender(); });
   wireSearchInput("al-search", st, rerender);
 }

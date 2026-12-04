@@ -149,7 +149,7 @@ def duplicate_candidates(req):
         for a, b in combinations(albums, 2):
             if min(len(a["title"]), len(b["title"])) < ALBUM_DUPLICATE_MIN_SHORT_LEN:
                 continue
-            score = DUPLICATE_SCORER(a["title"], b["title"])
+            score = DUPLICATE_SCORER(a["title"], b["title"], processor=default_process)
             if score < min_score or (min(a["albumId"], b["albumId"]), max(a["albumId"], b["albumId"])) in dismissed:
                 continue
             candidates.append({"a": a, "b": b, "score": round(score, 1)})
@@ -509,48 +509,55 @@ def _album_group_key(title: str) -> str:
     return base_key(title) or fold(title)
 
 
+def _chunks(items: list, size: int = 400):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
 def album_profiles(c, album_ids: list[int]) -> dict[int, dict]:
     """Everything the review UI shows about a set of albums, in a handful of batched queries."""
     ids = list(dict.fromkeys(int(i) for i in album_ids))
     if not ids:
         return {}
     out = {}
-    for aid, title, year, mbid, cover, artist_id, artist_name, artist_mbid in c.execute(
-            f"SELECT al.id, al.title, al.year, al.mbid, al.cover_status, ar.id, ar.name, ar.mbid FROM albums al "
-            f"JOIN artists ar ON ar.id = al.artist_id WHERE al.id IN ({_in(ids)})", ids):
-        base, tags = split_title(title)
-        out[aid] = {"albumId": aid, "title": title, "year": year, "mbid": mbid, "coverStatus": cover,
-                    "artistId": artist_id, "artistName": artist_name, "artistMbid": artist_mbid,
-                    "baseKey": _album_group_key(title), "baseTitle": base, "tags": sorted(tags), "sequel": sequel_marker(title),
-                    "scrobbleCount": 0, "firstPlayed": None, "lastPlayed": None, "vinyl": [], "vinylCount": 0,
-                    "songCount": 0, "trackKeys": [], "rawTitles": {"lastfm": [], "discogs": []}, "mergedIn": 0, "mb": None}
-    for aid, n, first, last in c.execute(
-            f"SELECT album_id, count(*), min(played_at), max(played_at) FROM scrobbles WHERE album_id IN ({_in(ids)}) GROUP BY album_id", ids):
-        out[aid].update(scrobbleCount=n, firstPlayed=first, lastPlayed=last)
-    for aid, vid, rel, fmt, label, cat, raw in c.execute(
-            f"SELECT album_id, id, discogs_release_id, format, label, catalog_number, raw_title_text FROM vinyl_holdings WHERE album_id IN ({_in(ids)})", ids):
-        out[aid]["vinyl"].append({"vinylId": vid, "discogsReleaseId": rel, "format": fmt, "label": label, "catalogNumber": cat})
-        if raw not in out[aid]["rawTitles"]["discogs"]:
-            out[aid]["rawTitles"]["discogs"].append(raw)
-    for aid, raw in c.execute(
-            f"SELECT DISTINCT album_id, raw_album_text FROM scrobbles WHERE album_id IN ({_in(ids)}) AND raw_album_text IS NOT NULL", ids):
-        if len(out[aid]["rawTitles"]["lastfm"]) < 8:
-            out[aid]["rawTitles"]["lastfm"].append(raw)
     tracks = defaultdict(set)
-    for aid, title in c.execute(
-            f"""SELECT sc.album_id, s.title FROM scrobbles sc JOIN songs s ON s.id = sc.song_id WHERE sc.album_id IN ({_in(ids)})
-                UNION SELECT album_id, title FROM songs WHERE album_id IN ({_in(ids)})""", ids + ids):
-        tracks[aid].add(base_key(title))
+    for chunk in _chunks(ids):
+        marks = _in(chunk)
+        for aid, title, year, mbid, cover, artist_id, artist_name, artist_mbid in c.execute(
+                f"SELECT al.id, al.title, al.year, al.mbid, al.cover_status, ar.id, ar.name, ar.mbid FROM albums al "
+                f"JOIN artists ar ON ar.id = al.artist_id WHERE al.id IN ({marks})", chunk):
+            base, tags = split_title(title)
+            out[aid] = {"albumId": aid, "title": title, "year": year, "mbid": mbid, "coverStatus": cover,
+                        "artistId": artist_id, "artistName": artist_name, "artistMbid": artist_mbid,
+                        "baseKey": _album_group_key(title), "baseTitle": base, "tags": sorted(tags), "sequel": sequel_marker(title),
+                        "scrobbleCount": 0, "firstPlayed": None, "lastPlayed": None, "vinyl": [], "vinylCount": 0,
+                        "songCount": 0, "trackKeys": [], "rawTitles": {"lastfm": [], "discogs": []}, "mergedIn": 0, "mb": None}
+        for aid, n, first, last in c.execute(
+                f"SELECT album_id, count(*), min(played_at), max(played_at) FROM scrobbles WHERE album_id IN ({marks}) GROUP BY album_id", chunk):
+            out[aid].update(scrobbleCount=n, firstPlayed=first, lastPlayed=last)
+        for aid, vid, rel, fmt, label, cat, raw in c.execute(
+                f"SELECT album_id, id, discogs_release_id, format, label, catalog_number, raw_title_text FROM vinyl_holdings WHERE album_id IN ({marks})", chunk):
+            out[aid]["vinyl"].append({"vinylId": vid, "discogsReleaseId": rel, "format": fmt, "label": label, "catalogNumber": cat})
+            if raw not in out[aid]["rawTitles"]["discogs"]:
+                out[aid]["rawTitles"]["discogs"].append(raw)
+        for aid, raw in c.execute(
+                f"SELECT DISTINCT album_id, raw_album_text FROM scrobbles WHERE album_id IN ({marks}) AND raw_album_text IS NOT NULL", chunk):
+            if len(out[aid]["rawTitles"]["lastfm"]) < 8:
+                out[aid]["rawTitles"]["lastfm"].append(raw)
+        for aid, title in c.execute(
+                f"""SELECT sc.album_id, s.title FROM scrobbles sc JOIN songs s ON s.id = sc.song_id WHERE sc.album_id IN ({marks})
+                    UNION SELECT album_id, title FROM songs WHERE album_id IN ({marks})""", chunk + chunk):
+            tracks[aid].add(base_key(title))
+        for aid, n in c.execute(
+                f"SELECT canonical_id, count(*) FROM merge_log WHERE entity_type = 'album' AND undone_at IS NULL AND canonical_id IN ({marks}) GROUP BY canonical_id", chunk):
+            out[aid]["mergedIn"] = n
     for aid, keys in tracks.items():
         out[aid]["trackKeys"] = sorted(keys)
         out[aid]["songCount"] = len(keys)
-    for aid, n in c.execute(
-            f"SELECT canonical_id, count(*) FROM merge_log WHERE entity_type = 'album' AND undone_at IS NULL AND canonical_id IN ({_in(ids)}) GROUP BY canonical_id", ids):
-        out[aid]["mergedIn"] = n
     by_mbid = {a["mbid"]: a for a in out.values() if a["mbid"]}
-    if by_mbid:
+    for chunk in _chunks([f"lookup:release-group:{m}" for m in by_mbid]):
         for key, payload in c.execute(
-                f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(by_mbid)})", [f"lookup:release-group:{m}" for m in by_mbid]):
+                f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(chunk)})", chunk):
             rg = json.loads(payload)
             if rg:
                 by_mbid[key.split(":", 2)[2]]["mb"] = {k: rg.get(k) for k in ("title", "primaryType", "secondaryTypes", "firstReleaseDate", "artistCredit")}
@@ -810,19 +817,48 @@ def near_matches(req):
     return {"matches": [{**{k: v for k, v in profiles[i].items() if k != "trackKeys"}, "similarity": round(s, 1)} for i, s in scored[:8]]}
 
 
-@route("GET", "/api/albums/verify")
-def verify(req):
-    """Flags computed from cached release-group lookups (the album-verify sweep fills the cache)."""
-    with read_conn() as c:
-        rows = c.execute(
-            """SELECT al.id, al.title, al.year, al.mbid, ar.name, ar.mbid,
-                      (SELECT count(*) FROM scrobbles sc WHERE sc.album_id = al.id) plays,
-                      (SELECT count(*) FROM vinyl_holdings vh WHERE vh.album_id = al.id) vinyl
-               FROM albums al JOIN artists ar ON ar.id = al.artist_id
-               WHERE al.mbid IS NOT NULL
-                 AND NOT EXISTS (SELECT 1 FROM review_marks m WHERE m.entity_type = 'album' AND m.entity_id = al.id AND m.mark = 'verified:album-mbid')""").fetchall()
+def verify_albums(c, artist_id: int | None = None) -> dict:
+    """Flags computed from cached release-group lookups, optionally scoped to one artist."""
+    owner_clause = "AND al.artist_id = ?" if artist_id is not None else ""
+    params = (artist_id,) if artist_id is not None else ()
+    rows = c.execute(
+        f"""SELECT al.id, al.title, al.year, al.mbid, ar.name, ar.mbid,
+                  (SELECT count(*) FROM scrobbles sc WHERE sc.album_id = al.id) plays,
+                  (SELECT count(*) FROM vinyl_holdings vh WHERE vh.album_id = al.id) vinyl
+           FROM albums al JOIN artists ar ON ar.id = al.artist_id
+           WHERE al.mbid IS NOT NULL {owner_clause}
+             AND NOT EXISTS (SELECT 1 FROM review_marks m WHERE m.entity_type = 'album' AND m.entity_id = al.id AND m.mark = 'verified:album-mbid')""",
+        params,
+    ).fetchall()
+    if artist_id is not None:
+        if not rows:
+            return {"checked": 0, "unchecked": 0, "flagged": []}
+        aids = [r[0] for r in rows]
+        cache = {}
+        for chunk in _chunks([f"lookup:release-group:{r[3]}" for r in rows]):
+            for k, v in c.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(chunk)})", chunk):
+                cache[k[len("lookup:release-group:"):]] = json.loads(v)
+        artist_ids = {r[0]: artist_id for r in rows}
+        credits = defaultdict(set)
+        for chunk in _chunks(aids):
+            for alb, art in c.execute(f"SELECT album_id, artist_id FROM album_artists WHERE album_id IN ({_in(chunk)})", chunk):
+                credits[alb].add(art)
+        sets = artist_mbid_sets(c, sorted(set().union(*credits.values(), {artist_id})))
+        mbid_sets = {alb: set().union(*(sets.get(a, set()) for a in arts)) for alb, arts in credits.items()}
+        here_songs = defaultdict(dict)
+        types_here = {}
+        for chunk in _chunks(aids):
+            marks = _in(chunk)
+            for alb, sid, stitle in c.execute(
+                    f"SELECT album_id, id, title FROM songs WHERE album_id IN ({marks}) "
+                    f"UNION SELECT sc.album_id, s.id, s.title FROM scrobbles sc JOIN songs s ON s.id = sc.song_id WHERE sc.album_id IN ({marks})",
+                    chunk + chunk):
+                here_songs[alb][sid] = stitle
+            for r in c.execute(f"SELECT id, release_type, release_type_source FROM albums WHERE id IN ({marks}) AND release_type IS NOT NULL", chunk):
+                types_here[r[0]] = r[1:]
+    else:
         cache = {k[len("lookup:release-group:"):]: json.loads(v) for k, v in c.execute(
-            "SELECT key, payload_json FROM mb_cache WHERE key LIKE 'lookup:release-group:%'")}
+            "SELECT key, payload_json FROM mb_cache WHERE key GLOB 'lookup:release-group:*'")}
         # album id -> every MusicBrainz artist id its credited artists count as
         artist_ids = dict(c.execute("SELECT id, artist_id FROM albums WHERE mbid IS NOT NULL").fetchall())
         credits = defaultdict(set)
@@ -880,6 +916,7 @@ def verify(req):
             continue
         checked += 1
         rg = cache[mbid]
+        here = here_of(aid)
         flags = []
         if rg is None:
             flags.append({"code": "not_a_release_group", "severity": "high", "text": "This id isn't a release group on MusicBrainz (it may be a release id — try “Audit identity”)."})
@@ -896,15 +933,22 @@ def verify(req):
             if year and first.isdigit() and int(first) != year:
                 flags.append({"code": "year_mismatch", "severity": "medium",
                               "text": f"Year here is {year}, but it was first released in {first} (a reissue's year?)."})
-            tf = type_flag(title, [rg.get("primaryType")] + (rg.get("secondaryTypes") or []), here_of(aid))
+            tf = type_flag(title, [rg.get("primaryType")] + (rg.get("secondaryTypes") or []), here)
             if tf:
                 flags.append(tf)
         if flags:
             flagged.append({"albumId": aid, "title": title, "year": year, "mbid": mbid, "artistName": artist_name,
-                            "scrobbleCount": plays, "vinylCount": vinyl, "mb": rg, "here": here_of(aid), "flags": flags})
+                            "scrobbleCount": plays, "vinylCount": vinyl, "mb": rg, "here": here, "flags": flags})
     sev = {"high": 0, "medium": 1, "low": 2}
     flagged.sort(key=lambda x: (min(sev[f["severity"]] for f in x["flags"]), -(x["vinylCount"] * 50 + x["scrobbleCount"])))
     return {"checked": checked, "unchecked": len(rows) - checked, "flagged": flagged}
+
+
+@route("GET", "/api/albums/verify")
+def verify(req):
+    """Flags computed from cached release-group lookups (the album-verify sweep fills the cache)."""
+    with read_conn() as c:
+        return verify_albums(c, artist_id=req.int("artistId"))
 
 
 @route("GET", "/api/albums/profile")

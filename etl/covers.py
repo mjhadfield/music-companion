@@ -35,9 +35,13 @@ COVERS_DIR = Path(os.environ["MUSIC_COVERS_DIR"]) if os.environ.get("MUSIC_COVER
 MAX_COVER_BYTES = 5 * 1024 * 1024  # generous for one cover thumbnail; guards against something absurd
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
 _HEADERS = {"User-Agent": "MusicCompanion/1.0 (personal-use maintenance tool)"}
+_SESSION = requests.Session()
+_SESSION.headers.update(_HEADERS)
 PENDING_DIR = COVERS_DIR / ".pending"   # fetched by an import, awaiting review -- never published (sync_covers copies files, not dirs)
 REMOVED_DIR = COVERS_DIR / ".removed"   # set aside, not deleted: undo puts it back
 SMALL, FULL = 250, 500                  # Cover Art Archive thumbnail sizes, px
+MAX_UPLOAD_PX = 800                     # manual uploads/URLs larger than this are scaled down before saving
+JPEG_QUALITY = 88
 FULL_SIZE_PLAYS = 5                     # from this many plays (or a copy on vinyl) an album gets the 500px cover
 
 
@@ -90,8 +94,8 @@ def caa_front(mbid: str, size: int = FULL) -> bytes | None:
     None too: callers treat it as "not this time", never as a crash."""
     for kind in ("release", "release-group"):
         try:
-            resp = requests.get(f"https://coverartarchive.org/{kind}/{mbid}/front-{size}",
-                                timeout=10, allow_redirects=True, headers=_HEADERS)
+            resp = _SESSION.get(f"https://coverartarchive.org/{kind}/{mbid}/front-{size}",
+                                timeout=10, allow_redirects=True)
         except requests.RequestException:
             continue
         if resp.status_code == 200 and _looks_like_image(resp):
@@ -202,7 +206,7 @@ def storage() -> dict:
 def download(url: str) -> tuple[bytes | None, str | None]:
     """-> (image bytes, None) or (None, why not)."""
     try:
-        resp = requests.get(url, timeout=15, headers=_HEADERS, allow_redirects=True)
+        resp = _SESSION.get(url, timeout=15, allow_redirects=True)
     except requests.RequestException as exc:
         return None, str(exc)
     if resp.status_code != 200:
@@ -217,11 +221,41 @@ def sniff_image(content: bytes) -> bool:
     return content[:3] == b"\xff\xd8\xff" or content[:8] == b"\x89PNG\r\n\x1a\n" or (content[:4] == b"RIFF" and content[8:12] == b"WEBP")
 
 
+def _resize_if_needed(content: bytes, max_px: int = MAX_UPLOAD_PX) -> bytes:
+    """Scale oversized manual uploads/pasted covers down to max_px on the longest side."""
+    import io
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return content
+    try:
+        with Image.open(io.BytesIO(content)) as img:
+            im = ImageOps.exif_transpose(img)
+            if max(im.size) <= max_px:
+                return content
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                rgb = bg
+            elif im.mode != "RGB":
+                rgb = im.convert("RGB")
+            else:
+                rgb = im.copy()
+            rgb.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+            return buf.getvalue()
+    except Exception:
+        return content
+
+
 def save_holding_cover(holding_id: int, content: bytes) -> str:
     """One copy's own cover -> its file name. Named by content, so every image gets its own file:
     undoing a change just points back at the previous file (still there), and the site's
     browsers can never show a stale cached one."""
     import hashlib
+    content = _resize_if_needed(content)
     name = f"h{int(holding_id)}-{hashlib.sha1(content).hexdigest()[:10]}.jpg"
     COVERS_DIR.mkdir(parents=True, exist_ok=True)
     (COVERS_DIR / name).write_bytes(content)
@@ -232,7 +266,7 @@ def fetch_from_url(conn, album_id: int, url: str) -> tuple[bool, str | None]:
     """Manual override. Returns (ok, error_message) -- error_message is set only when ok is
     False, for the maintenance UI to show back to whoever pasted the url."""
     try:
-        resp = requests.get(url, timeout=10, headers=_HEADERS)
+        resp = _SESSION.get(url, timeout=10)
     except requests.RequestException as exc:
         return False, str(exc)
     if resp.status_code != 200:
@@ -240,6 +274,6 @@ def fetch_from_url(conn, album_id: int, url: str) -> tuple[bool, str | None]:
     if not _looks_like_image(resp):
         content_type = resp.headers.get("Content-Type", "(none)")
         return False, f"doesn't look like an image (content-type: {content_type})"
-    _save(album_id, resp.content)
+    _save(album_id, _resize_if_needed(resp.content))
     _mark(conn, album_id, "ok")
     return True, None

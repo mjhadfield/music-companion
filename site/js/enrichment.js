@@ -139,3 +139,19 @@ function attachCoverArt(imgEl, albumId, coverStatus, coverVersion) {
 function coverUrl(albumId, coverVersion) {
   return `public/covers/${albumId}.jpg${coverVersion ? `?v=${encodeURIComponent(coverVersion)}` : ""}`;
 }
+
+// Each artist's cover face (most played album with a cover, falling back to any covered album
+// crediting them) -- cached once per database so Home, Artists, Artist, and Live share it.
+const _artistFacesCache = { db: null, map: null };
+function artistFaces() {
+  if (_artistFacesCache.db === db && _artistFacesCache.map) return _artistFacesCache.map;
+  const faces = {};
+  for (const r of query(`SELECT s.artist_id, s.album_id, al.cover_updated_at, count(*) AS c FROM scrobbles s JOIN albums al ON al.id = s.album_id WHERE al.cover_status = 'ok' GROUP BY s.artist_id, s.album_id`)) {
+    if (!faces[r.artist_id] || r.c > faces[r.artist_id].c) faces[r.artist_id] = { id: r.album_id, v: r.cover_updated_at, c: r.c };
+  }
+  for (const r of query(`SELECT aa.artist_id, al.id, al.cover_updated_at FROM album_artists aa JOIN albums al ON al.id = aa.album_id WHERE al.cover_status = 'ok'`)) {
+    faces[r.artist_id] ||= { id: r.id, v: r.cover_updated_at, c: 0 };
+  }
+  _artistFacesCache.db = db;
+  return (_artistFacesCache.map = faces);
+}

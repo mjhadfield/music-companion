@@ -5,7 +5,10 @@
 // ---------------------------------------------------------------------
 const apFmt = (n) => Number(n || 0).toLocaleString();
 const AP_MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const apMonthYear = (iso) => { const d = new Date(iso); return `${AP_MON[d.getMonth()]} ${d.getFullYear()}`; };
+const apMonthYear = (iso) => {
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(iso) ? `${iso}T12:00:00` : iso);
+  return `${AP_MON[d.getMonth()]} ${d.getFullYear()}`;
+};
 
 function apCover(albumId, status, version, title, cls = "") {
   return status === "ok"
@@ -34,10 +37,9 @@ function apGroups(ref, matched, albumId) {
   return groups.length > 1 ? groups : [{ key: "", label: "", tracks: matched.tracks }];
 }
 
-function apTracklistHtml(albumId, songs) {
-  const ref = albumReferenceTracklist(albumId);
+function apTracklistHtml(albumId, songs, ref = albumReferenceTracklist(albumId)) {
   const max = Math.max(1, ...songs.map((x) => x.plays));
-  // a track of 30 s or less can't show a play: Last.fm never counts one
+  // tracks of 30 s or less were not counted by historical Last.fm
   const short = (t) => { const secs = secsOf(t.dur); return secs != null && secs > 0 && secs <= TOO_SHORT_SECS; };
   const row = (t, n) => {
     const s = t.again ? null : t.song;
@@ -47,7 +49,7 @@ function apTracklistHtml(albumId, songs) {
       <span class="ap-pos">${esc(t.pos || String(n))}</span>
       <span class="ap-tt">${esc(t.title)}${s?.shows ? ` <i class="livedot" title="Heard live at ${apFmt(s.shows)} show${s.shows === 1 ? "" : "s"}">●</i>` : ""}</span>
       <span class="ap-plays">${t.again ? `<span title="Counted on its first line above">↑</span>` : plays ? apFmt(plays)
-        : tooShort ? `<span class="ap-tooshort" title="Last.fm only counts a play of a track longer than 30 seconds, so this one can never show a play">too short to scrobble</span>` : "—"}</span>
+        : tooShort ? `<span class="ap-tooshort" title="Tracks of 30 seconds or less were not counted by Last.fm">short track (≤ 30s)</span>` : "—"}</span>
       <span class="ap-dur">${esc(t.dur || "")}</span>
       ${plays ? `<i class="ap-bar" style="--w:${(plays / max).toFixed(3)}"></i>` : ""}
     </li>`;
@@ -122,7 +124,7 @@ function renderAlbum(id) {
   const lastShow = shows[shows.length - 1] || null;
 
   // similar albums: other artists' albums sharing the most of this one's genres (one per artist), ones you've played or own
-  const genreIds = query(`SELECT genre_id FROM album_genres WHERE album_id IN (${marks})`, scope).map((r) => r.genre_id);
+  const genreIds = hasTable("album_genres") ? query(`SELECT genre_id FROM album_genres WHERE album_id IN (${marks})`, scope).map((r) => r.genre_id) : [];
   const similar = [];
   if (genreIds.length) {
     // a shared genre counts for more the rarer it is in your library ("rock and roll" says more than "rock")
@@ -179,7 +181,8 @@ function renderAlbum(id) {
   const kpi = (value, label, cls = "") => `<div class="ap-kpi ${cls}"><b>${value}</b><span>${esc(label)}</span></div>`;
   const yearText = album.year || parts.map((p) => p.year).filter(Boolean)[0] || "";
   // its running time, from the tracklist shown (your pressing's, else MusicBrainz's original release)
-  const refTracks = albumReferenceTracklist(id)?.tracks || [];
+  const refObj = albumReferenceTracklist(id);
+  const refTracks = refObj?.tracks || [];
   const runSecs = refTracks.reduce((n, t) => n + (secsOf(t.duration) || 0), 0);
   const runtime = runSecs && refTracks.every((t) => secsOf(t.duration)) ? fmtDuration(runSecs * 1000) : "";
   const listened = listenTime(`WHERE s.album_id IN (${marks})`, scope);
@@ -210,7 +213,7 @@ function renderAlbum(id) {
       </section>
 
       <div class="ap-body">
-        <div class="ap-main">${apTracklistHtml(id, songs) || `<section class="ap-card"><p class="subtle">Nothing played from this album yet, and no tracklist.</p></section>`}${liveHtml()}</div>
+        <div class="ap-main">${apTracklistHtml(id, songs, refObj) || `<section class="ap-card"><p class="subtle">Nothing played from this album yet, and no tracklist.</p></section>`}${liveHtml()}</div>
         <aside class="ap-side">
           ${hist.n ? `<section class="ap-card">
             <div class="ap-head"><h2>Your listening</h2>${artistPlays ? `<span class="subtle">${Math.round((hist.n / artistPlays) * 100)}% of your ${esc(album.artist_name)} plays</span>` : ""}</div>

@@ -63,7 +63,7 @@
     <button data-tab="missing">Missing MBID</button>
     <button data-tab="suggestions">Suggestions</button>
     <button data-tab="singles">Singles</button>
-    <button data-tab="types">Types</button>
+    <button data-tab="types">Types &amp; Years</button>
     <button data-tab="covers">Covers</button>
     <button data-tab="unmerge">Unmerge</button>
     <button data-tab="duplicates">Duplicates</button>
@@ -121,11 +121,11 @@
     <div id="sg-list"><div class="status-line">Loading…</div></div>
   </section>
 
-  <!-- Types: what kind of release each album is (release_types.py) ------------------------------ -->
+  <!-- Types & Years (release_types.py & album_years.py) ------------------------------------- -->
   <section data-panel="types" hidden>
     <p class="meta" style="margin:0 0 10px">What kind of release each album is, from MusicBrainz's release-group type. The site's artist page shows <b>albums, EPs and live albums</b> as the discography and folds <b>singles, compilations and everything else</b> away — untyped ones (no MusicBrainz id, or not looked up yet) fold away too until they're typed. Nothing changes until you Apply; one batch, undo it any time. A type set by hand is never touched by the fill.</p>
-    <div class="card" id="ty-fill"><div class="meta">Loading the dry run…</div></div>
     <div class="card" id="yr-fill" hidden></div>
+    <div class="card" id="ty-fill"><div class="meta">Loading the dry run…</div></div>
     <div class="card">
       <h2>One artist</h2>
       <p class="meta">Their albums as the artist page will split them — green edge = discography, grey = folded. Change one by hand here.</p>
@@ -141,7 +141,9 @@
       <span id="cv-pick" style="display:none"><input type="search" id="cv-artist-q" placeholder="Find an artist…" style="width:200px" />
         <select id="cv-artist-list" aria-label="Artists with albums to cover"></select></span>
       <span class="meta" id="cv-summary"></span><span class="spacer"></span>
+      <button class="small" id="cv-queue-top" title="Download up to 40 missing covers into Inbox › Covers (owned vinyl and most played first)">Queue top 40 into Inbox › Covers</button>
       <button class="small" id="cv-first" style="display:none">Back to the top</button></div>
+    <div id="cv-sweep"></div>
     <div id="cv-grid" class="cv-grid"><div class="status-line">Loading…</div></div>
     <div class="cv-bar"><span id="cv-tally" class="meta"></span><span class="spacer"></span>
       <button class="small" id="cv-skip-page">Leave these for later →</button>
@@ -408,6 +410,10 @@ async function loadAlbumSuggestions() {
     asList.appendChild(el);
   }
   if (!data.items.length) asList.innerHTML = `<div class="empty">${total ? "None at this tier." : "No album suggestions waiting — use “Find suggestions” above."}</div>`;
+  const asQueueBtn = document.getElementById("as-queue-all");
+  const asReady = [...asList.querySelectorAll(".review-item:not(.done):not(.queued)")].filter((el) => el.querySelector(".sugg input[type=radio]:checked")).length;
+  asQueueBtn.textContent = `Queue selected (${fmtNum(asReady)})`;
+  asQueueBtn.disabled = !asReady;
   asKeys.first();
   if (data.count > data.items.length) asList.insertAdjacentHTML("beforeend", `<div class="meta" style="padding:8px">Showing the first ${fmtNum(data.items.length)} of ${fmtNum(data.count)} — apply these and the rest come up.</div>`);
 }
@@ -416,9 +422,11 @@ document.getElementById("as-tiers").addEventListener("click", (e) => {
   if (b) { asTier = b.dataset.tier; loadAlbumSuggestions(); }
 });
 document.getElementById("as-queue-all").addEventListener("click", () => {
-  const items = [...asList.querySelectorAll(".review-item:not(.done)")].filter((el) => el.querySelector(".sugg input[type=radio]:checked"));
+  const items = [...asList.querySelectorAll(".review-item:not(.done):not(.queued)")].filter((el) => el.querySelector(".sugg input[type=radio]:checked"));
   if (!items.length) { toast("Nothing selected here — pick a suggestion on the ones you're sure of."); return; }
   items.forEach((el) => el.querySelector("[data-key='a']").click());
+  document.getElementById("as-queue-all").textContent = "Queue selected (0)";
+  document.getElementById("as-queue-all").disabled = true;
   toast(`${plural(items.length, "album")} queued — Review & apply checks each one first`);
 });
 document.getElementById("as-start").addEventListener("click", async () => {
@@ -462,14 +470,20 @@ function paintSingles() {
   }
   if (!shown.length) sgList.innerHTML = `<div class="empty">Nothing here.</div>`;
   else if (shown.length > 200) sgList.insertAdjacentHTML("beforeend", `<div class="meta" style="padding:8px">Showing 200 of ${fmtNum(shown.length)} — apply these and the rest come up.</div>`);
+  const sgQueueBtn = document.getElementById("sg-queue-all");
+  const sgReady = [...sgList.querySelectorAll(".review-item:not(.done):not(.queued)")].length;
+  sgQueueBtn.textContent = `${sgTier === "high" ? "Queue all high-confidence" : "Queue all shown"} (${fmtNum(sgReady)})`;
+  sgQueueBtn.disabled = !sgReady;
   sgKeys.first();
 }
 document.getElementById("sg-tiers").addEventListener("click", (e) => { const b = e.target.closest("[data-tier]"); if (b) { sgTier = b.dataset.tier; paintSingles(); } });
 document.getElementById("sg-find").addEventListener("input", () => sgData && paintSingles());
 document.getElementById("sg-queue-all").addEventListener("click", () => {
-  const items = [...sgList.querySelectorAll(".review-item:not(.done)")];
+  const items = [...sgList.querySelectorAll(".review-item:not(.done):not(.queued)")];
   if (!items.length) { toast("Nothing left to queue here."); return; }
   items.forEach((el) => el.querySelector("[data-key='m']").click());
+  document.getElementById("sg-queue-all").textContent = `${sgTier === "high" ? "Queue all high-confidence" : "Queue all shown"} (0)`;
+  document.getElementById("sg-queue-all").disabled = true;
   toast(`${plural(items.length, "single")} queued — Review & apply checks each one first`);
 });
 
@@ -697,6 +711,12 @@ document.getElementById("cv-modes").addEventListener("click", (e) => {
   cvOffset = 0;
   loadCovers();
 });
+document.getElementById("cv-queue-top").addEventListener("click", async (e) => {
+  e.target.disabled = true;
+  await runSweep(document.getElementById("cv-sweep"), "covers-inbox", 40);
+  e.target.disabled = false;
+  loadCovers();
+});
 
 function coverCard(it) {
   const card = document.createElement("div");
@@ -868,14 +888,14 @@ async function loadYears() {
   const stat = (n, l) => `<div><div class="n">${fmtNum(n || 0)}</div><div class="l">${l}</div></div>`;
   box.innerHTML = `<h2>Years from MusicBrainz — dry run</h2>
     <p class="meta">An album with a MusicBrainz id but no year gets the year its release group first came out (the original, not a reissue). An album that has a year keeps it. Nothing changes until you Apply; one batch, undo it any time.</p>
-    <div class="ty-stats">${stat(data.yearless, "albums with an id and no year")}${stat(data.count, "would get a year")}${stat(data.used, "of them played or owned")}${stat(data.artistsToLookUp, "artists still to look up")}</div>
+    <div class="ty-stats">${stat(data.yearless, "albums with an id and no year")}${stat(data.yearlessHighPlay || 0, "with 10+ plays, no year")}${stat(data.count, "cached years ready")}${stat(data.highPlayReady || 0, "10+ plays, cached ready")}${stat(data.artistsToLookUp, "artists still to look up")}</div>
     <div class="row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      <button class="good" data-act="apply"${data.count ? "" : " disabled"}>Apply — ${fmtNum(data.count)} years</button>
+      <button class="good" data-act="apply"${data.count ? "" : " disabled"}>Apply cached years (${fmtNum(data.count)} ready — no API calls)</button>
       <span style="flex:1"></span>
       ${data.artistsToLookUp ? `<label class="meta">Look up <select data-role="n"><option>100</option><option selected>500</option><option>1000</option></select> artists</label><button class="small" data-act="lookup">Look up on MusicBrainz</button><span class="meta">one request an artist — their whole discography</span>` : ""}
     </div>
     <div id="yr-sweep"></div>
-    ${data.sample.length ? `<h3 style="margin-top:16px">Most played that would get a year</h3><table class="ty-table"><tbody>
+    ${data.sample.length ? `<h3 style="margin-top:16px">Most played that would get a year</h3><table class="ty-table"><thead><tr><th>Album</th><th>Year</th><th class="num">Plays</th></tr></thead><tbody>
       ${data.sample.map((r) => `<tr><td>${tyAlbum({ ...r, year: null })}</td><td><b>${r.year}</b></td><td class="num">${fmtNum(r.plays)}</td></tr>`).join("")}</tbody></table>` : ""}`;
   box.querySelector("[data-act='lookup']")?.addEventListener("click", async (e) => {
     e.target.disabled = true;

@@ -155,6 +155,7 @@ function singleItem(x, { basket, keys, showArtist = false }) {
   // so only the tracks the album has move there and the single stays (singles.py).
   const el = document.createElement("div");
   el.className = "review-item wb-item";
+  if (x.tier === "high") el.dataset.safe = "1";
   const to = x.target, fold = x.kind !== "tracks";
   const on = (t) => t.onTarget !== false;                              // (older servers didn't say: every track was on the album)
   const moving = x.tracks.filter(on);

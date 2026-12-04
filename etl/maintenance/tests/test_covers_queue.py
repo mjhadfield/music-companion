@@ -25,6 +25,11 @@ MB = "dddddddd-0000-0000-0000-0000000000{:02d}"
 
 class CoversQueueTests(unittest.TestCase):
     def setUp(self):
+        self._orig_covers = (covers.COVERS_DIR, covers.PENDING_DIR, covers.REMOVED_DIR)
+        tmp = Path(tempfile.mkdtemp()) / "covers"
+        covers.COVERS_DIR = tmp
+        covers.PENDING_DIR = tmp / ".pending"
+        covers.REMOVED_DIR = tmp / ".removed"
         if DB_PATH.exists():
             DB_PATH.unlink()
         conn = sqlite3.connect(DB_PATH)
@@ -47,6 +52,7 @@ class CoversQueueTests(unittest.TestCase):
 
     def tearDown(self):
         self.conn.close()
+        covers.COVERS_DIR, covers.PENDING_DIR, covers.REMOVED_DIR = self._orig_covers
 
     def _queue(self):
         total, items = albums.covers_queue_rows(self.conn)

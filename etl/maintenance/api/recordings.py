@@ -32,7 +32,7 @@ def _maps(c, prefix: str, keys=None) -> dict:
                 out[k] = json.loads(row[0])
         return out
     return {k[len(prefix):]: json.loads(v) for k, v in c.execute(
-        "SELECT key, payload_json FROM mb_cache WHERE key LIKE ?", (prefix + "%",))}
+        "SELECT key, payload_json FROM mb_cache WHERE key GLOB ?", (prefix + "*",))}
 
 
 def classify(x: str, title: str, rels: list, tracks: dict, titles: dict, direct: dict) -> dict:

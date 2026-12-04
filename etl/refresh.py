@@ -90,13 +90,13 @@ def report(conn, before: dict) -> None:
     print(f"\nScrobbles: +{new_scrobbles:,} (was {before['scrobble_count']:,}, now {after_scrobbles:,})")
     if new_scrobbles > 0:
         # One row per newly-added scrobble (no SQL-level aggregation --
-        # tallied in Python below), most recent first, capped at exactly
-        # how many scrobbles this run actually added.
-        new_scrobble_artists = conn.execute(f"""
+        # tallied in Python below), scoped strictly by id > before['max_scrobble_id'].
+        new_scrobble_artists = conn.execute("""
             SELECT ar.name
             FROM scrobbles s JOIN artists ar ON ar.id = s.artist_id
-            ORDER BY s.id DESC LIMIT {new_scrobbles}
-        """).fetchall()
+            WHERE s.id > ?
+            ORDER BY s.id DESC
+        """, (before["max_scrobble_id"],)).fetchall()
         from collections import Counter
         tally = Counter(row[0] for row in new_scrobble_artists)
         for name, count in tally.most_common(8):

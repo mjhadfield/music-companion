@@ -17,8 +17,41 @@ JOBS_LOCK = None
 
 @route("GET", "/api/overview")
 def overview(req):
+    import album_years
     with read_conn() as c:
         one = lambda sql: c.execute(sql).fetchone()[0]  # noqa: E731
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        al_cols = {r[1] for r in c.execute("PRAGMA table_info(albums)")}
+        so_cols = {r[1] for r in c.execute("PRAGMA table_info(songs)")}
+        rt_expr = "coalesce(sum(al.release_type IS NOT NULL), 0)" if "release_type" in al_cols else "0"
+        len_expr = "coalesce(sum(so.length_ms IS NOT NULL), 0)" if "length_ms" in so_cols else "0"
+        cov_row = c.execute(
+            f"""SELECT count(*),
+                       coalesce(sum(ar.mbid IS NOT NULL), 0),
+                       coalesce(sum(al.mbid IS NOT NULL), 0),
+                       coalesce(sum(al.year IS NOT NULL), 0),
+                       {rt_expr},
+                       coalesce(sum(al.cover_status = 'ok'), 0),
+                       {len_expr}
+                FROM scrobbles s
+                LEFT JOIN artists ar ON ar.id = s.artist_id
+                LEFT JOIN albums al ON al.id = s.album_id
+                LEFT JOIN songs so ON so.id = s.song_id"""
+        ).fetchone()
+        genre_cov = one(
+            "SELECT count(*) FROM scrobbles s WHERE s.album_id IS NOT NULL AND EXISTS (SELECT 1 FROM album_genres ag WHERE ag.album_id = s.album_id)"
+        ) if "album_genres" in tables else 0
+        vinyl_cov = one(
+            """SELECT count(*) FROM scrobbles s WHERE s.album_id IN (
+                   SELECT album_id FROM vinyl_holdings
+                   UNION SELECT part_album_id FROM album_parts WHERE album_id IN (SELECT album_id FROM vinyl_holdings)
+               )"""
+        ) if "album_parts" in tables else one(
+            "SELECT count(*) FROM scrobbles s WHERE EXISTS (SELECT 1 FROM vinyl_holdings vh WHERE vh.album_id = s.album_id)"
+        )
+        live_cov = one(
+            "SELECT count(*) FROM scrobbles s WHERE s.song_id IS NOT NULL AND EXISTS (SELECT 1 FROM setlist_songs ss WHERE ss.song_id = s.song_id)"
+        )
         return {
             "artists": {
                 "missingMbid": one("SELECT count(DISTINCT artist_id) FROM scrobbles sc JOIN artists ar ON ar.id = sc.artist_id WHERE ar.mbid IS NULL"),
@@ -35,6 +68,7 @@ def overview(req):
                 "total": one("SELECT count(*) FROM albums"),
                 "missingMbid": one("SELECT count(*) FROM albums al WHERE al.mbid IS NULL AND NOT EXISTS (SELECT 1 FROM album_parts ap WHERE ap.album_id = al.id)"),
                 "merged": one("SELECT count(*) FROM merge_log WHERE entity_type = 'album' AND undone_at IS NULL"),
+                "cachedYearsReady": len(album_years.plan(c)),
             },
             "imports": {
                 "pending": one("SELECT count(*) FROM import_events WHERE reviewed_at IS NULL"),
@@ -47,6 +81,18 @@ def overview(req):
                                 "AND NOT EXISTS (SELECT 1 FROM review_marks m WHERE m.entity_type = 'song' AND m.entity_id = s.id AND m.mark LIKE 'no-album:%')"),
                 "setlistOnly": one("SELECT count(*) FROM songs s WHERE EXISTS (SELECT 1 FROM setlist_songs x WHERE x.song_id = s.id) "
                                    "AND NOT EXISTS (SELECT 1 FROM scrobbles c WHERE c.song_id = s.id)"),
+            },
+            "coverage": {
+                "totalPlays": cov_row[0],
+                "artistMbid": cov_row[1],
+                "albumMbid": cov_row[2],
+                "year": cov_row[3],
+                "releaseType": cov_row[4],
+                "cover": cov_row[5],
+                "length": cov_row[6],
+                "genre": genre_cov,
+                "vinyl": vinyl_cov,
+                "live": live_cov,
             },
         }
 
@@ -173,10 +219,16 @@ def undo(req):
             result = merge.undo_edit(c, item_id)
             reason = c.execute("SELECT reason FROM edit_log WHERE id = ?", (item_id,)).fetchone()[0] or ""
             if reason.startswith("suggestion:"):
-                c.execute("UPDATE suggestions SET status = 'pending', decided_at = NULL WHERE entity_type = ? AND entity_id = ?",
-                          (result["entityType"], result["entityId"]))
-                # an accepted suggestion's other candidates were auto-rejected -- bring them back too
-                c.execute("UPDATE suggestions SET status = 'pending', decided_at = NULL WHERE id = ?", (int(reason.split(":")[1]),))
+                parts = reason.split(":")
+                c.execute("UPDATE suggestions SET status = 'pending', decided_at = NULL WHERE id = ?", (int(parts[1]),))
+                if len(parts) >= 3:
+                    other_ids = [int(x) for x in parts[2].split(",") if x.strip()]
+                    if other_ids:
+                        c.execute(f"UPDATE suggestions SET status = 'pending', decided_at = NULL WHERE id IN ({','.join('?' * len(other_ids))})", other_ids)
+                else:
+                    # legacy edit_log entry without explicit auto-rejected ids
+                    c.execute("UPDATE suggestions SET status = 'pending', decided_at = NULL WHERE entity_type = ? AND entity_id = ?",
+                              (result["entityType"], result["entityId"]))
         else:
             raise ApiError("kind must be 'merge' or 'edit'")
     return result
@@ -205,15 +257,20 @@ def decide_suggestion(req):
         if action == "reject":
             c.execute("UPDATE suggestions SET status = 'rejected', decided_at = datetime('now') WHERE id = ?", (sid,))
             return {"id": sid, "status": "rejected"}
+        other_ids = [r[0] for r in c.execute(
+            "SELECT id FROM suggestions WHERE entity_type = ? AND entity_id = ? AND id != ? AND status = 'pending'",
+            (entity_type, entity_id, sid),
+        )]
+        reason = f"suggestion:{sid}:{','.join(map(str, other_ids))}"
         try:
-            edit = merge.edit_entity(c, entity_type, entity_id, {"mbid": mbid}, f"suggestion:{sid}")
+            edit = merge.edit_entity(c, entity_type, entity_id, {"mbid": mbid}, reason)
         except merge.MergeError as exc:
             if exc.code == "mbid_conflict":
                 raise ApiError(str(exc), 409, "mbid_conflict", conflict=exc.conflict, entityId=entity_id)
             raise
         c.execute("UPDATE suggestions SET status = 'accepted', decided_at = datetime('now') WHERE id = ?", (sid,))
-        c.execute("UPDATE suggestions SET status = 'rejected', decided_at = datetime('now') "
-                  "WHERE entity_type = ? AND entity_id = ? AND status = 'pending'", (entity_type, entity_id))
+        if other_ids:
+            c.execute(f"UPDATE suggestions SET status = 'rejected', decided_at = datetime('now') WHERE id IN ({','.join('?' * len(other_ids))})", other_ids)
     return {"id": sid, "status": "accepted", "editId": edit["editId"]}
 
 
@@ -223,7 +280,7 @@ def decide_suggestion(req):
 def start_sweep(req):
     kind = req.str("kind")
     # edition lookups are one request each and cache for good -- a bigger batch is fine there
-    limit = max(1, min(req.int("limit", 50), 1000 if kind in ("album-editions", "album-types", "song-recordings", "album-tracklists", "artist-about", "album-years", "single-lookups") else 300 if kind == "pressings" else 200))
+    limit = max(1, min(req.int("limit", 50), 1000 if kind in ("album-editions", "album-types", "song-recordings", "album-tracklists", "artist-about", "album-years", "single-lookups") else 300 if kind == "pressings" else 100 if kind == "covers-inbox" else 200))
     job_id = uuid.uuid4().hex
     params = {}
     if req.body.get("artistId"):

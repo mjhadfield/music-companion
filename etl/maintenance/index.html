@@ -44,6 +44,16 @@
   .tile .stat b.accent { color: var(--accent-soft); }
   .tile .go { margin-top: 10px; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent-soft); }
   .tile.soon { opacity: 0.55; pointer-events: none; }
+
+  .cov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 18px; margin-top: 8px; }
+  .cov-item { display: block; text-decoration: none; color: inherit; padding: 6px 8px; border-radius: var(--radius-sm); border: 1px solid transparent; }
+  .cov-item:hover { border-color: var(--edge); background: var(--surface-2); }
+  .cov-head { display: flex; justify-content: space-between; gap: 8px; font-size: 0.84rem; margin-bottom: 4px; }
+  .cov-head b { font-family: var(--font-mono); font-weight: 500; }
+  .cov-bar { height: 6px; border-radius: 3px; background: var(--surface-3); overflow: hidden; }
+  .cov-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+  .cov-bar i.high { background: var(--ok); }
+  .cov-sub { font-size: 0.74rem; color: var(--text-dim); margin-top: 3px; }
 </style>
 </head>
 <body class="ck-app">
@@ -94,6 +104,13 @@
     </div>
   </section>
 
+  <section id="coverage-section" hidden>
+    <div class="card">
+      <div class="card-head"><h2>Play-weighted coverage</h2><span class="spacer"></span><span class="meta" id="cov-total"></span></div>
+      <div class="cov-grid" id="cov-grid"></div>
+    </div>
+  </section>
+
   <section>
     <div class="card" id="integrity-card">
       <div class="card-head"><h2>Data integrity</h2><span class="spacer"></span><span class="meta" id="integrity-verdict">Checking…</span>
@@ -135,16 +152,53 @@ async function loadIntegrity(full = false) {
   if (!ok) { verdict.textContent = data.message; return; }
   const qc = data.quickCheck ? (data.quickCheck.join(" ") === "ok" ? " · SQLite page check: ok" : ` · SQLite page check: ${data.quickCheck.slice(0, 3).join("; ")}`) : "";
   verdict.innerHTML = (data.hard ? `<span class="bad-text">${plural(data.hard, "hard problem")}</span>` : `<span class="ok-text">✓ No hard problems</span>`) + esc(qc);
-  document.getElementById("integrity-rows").innerHTML = data.items.map((i) => `<tr>
+  document.getElementById("integrity-rows").innerHTML = data.items.map((i) => {
+    let act = "";
+    if (i.count) {
+      if (i.check === "orphan_covers") act = `<button class="small" data-fix="orphan_covers">Set aside (${fmtNum(i.count)})</button>`;
+      else if (i.fixable) act = `<button class="small" data-fix="${i.check}">Queue fix</button>`;
+      else if (i.link) act = `<a class="small" href="${i.link}">Open →</a>`;
+    }
+    return `<tr>
       <td>${esc(i.description)}${i.examples.length ? `<details><summary class="meta">examples</summary><div class="meta">${i.examples.slice(0, 20).map((e) => esc(e.text)).join("<br>")}</div></details>` : ""}</td>
       <td><span class="badge ${SEVERITY[i.severity][1]}">${SEVERITY[i.severity][0]}</span></td>
       <td class="num">${i.count ? `<b>${fmtNum(i.count)}</b>` : "0"}</td>
-      <td class="actions">${i.fixable && i.count ? `<button class="small" data-fix="${i.check}">Queue fix</button>` : ""}</td></tr>`).join("");
-  document.querySelectorAll("[data-fix='alias_missing_target']").forEach((b) => b.addEventListener("click", () => {
-    const item = data.items.find((x) => x.check === "alias_missing_target");
-    item.examples.forEach((e) => fixBasket.add(`alias:${e.id}`, { type: "removeAlias", aliasId: e.id }, `Remove dangling import alias ${esc(e.text)}`));
-    toast(`${plural(item.examples.length, "alias")} queued — Review & apply checks them first`);
-  }));
+      <td class="actions">${act}</td></tr>`;
+  }).join("");
+  const itemOf = (name) => data.items.find((x) => x.check === name);
+  ["alias_missing_target", "alias_key_missing_artist"].forEach((chk) => {
+    document.querySelector(`[data-fix='${chk}']`)?.addEventListener("click", () => {
+      const item = itemOf(chk);
+      item.examples.forEach((e) => fixBasket.add(`alias:${e.id}`, { type: "removeAlias", aliasId: e.id }, `Remove dangling import alias ${esc(e.text)}`));
+      toast(`${plural(item.examples.length, "alias")} queued — Review & apply checks them first`);
+    });
+  });
+  document.querySelector("[data-fix='orphan_songs']")?.addEventListener("click", () => {
+    const ids = itemOf("orphan_songs").examples.map((e) => e.id);
+    if (!ids.length) return;
+    fixBasket.add(`orphan-songs:${ids[0]}:${ids.length}`, { type: "deleteOrphanSongs", songIds: ids }, `Remove ${plural(ids.length, "orphan song")}`);
+    toast(`${plural(ids.length, "orphan song")} queued — Review & apply checks them first`);
+  });
+  document.querySelector("[data-fix='orphan_albums']")?.addEventListener("click", () => {
+    const ids = itemOf("orphan_albums").examples.map((e) => e.id);
+    if (!ids.length) return;
+    fixBasket.add(`orphan-albums:${ids[0]}:${ids.length}`, { type: "deleteOrphanAlbums", albumIds: ids }, `Remove ${plural(ids.length, "orphan album")}`);
+    toast(`${plural(ids.length, "orphan album")} queued — Review & apply checks them first`);
+  });
+  document.querySelector("[data-fix='genre_hidden_conflict']")?.addEventListener("click", () => {
+    const n = itemOf("genre_hidden_conflict").count;
+    fixBasket.add("genre-hidden-conflicts", { type: "fixGenreHiddenConflicts" }, `Clear ${plural(n, "hidden-genre conflict")}`);
+    toast("Hidden-genre conflict fix queued — Review & apply checks it first");
+  });
+  document.querySelector("[data-fix='orphan_covers']")?.addEventListener("click", async (e) => {
+    const n = itemOf("orphan_covers").count;
+    if (!confirm(`Move ${plural(n, "orphan cover file")} from data/covers/ into .removed/? They won't be permanently deleted.`)) return;
+    e.currentTarget.disabled = true;
+    const res = await api("/api/housekeeping/set-aside-orphan-covers", {});
+    if (!res.ok) { toast(esc(res.data.message), { error: true }); e.currentTarget.disabled = false; return; }
+    toast(`Moved ${plural(res.data.moved, "orphan cover")} aside`);
+    loadIntegrity();
+  });
 }
 document.getElementById("integrity-full").addEventListener("click", async (e) => {
   e.target.disabled = true; e.target.textContent = "Checking…";
@@ -190,9 +244,33 @@ async function loadOverview() {
   const fill = (key, html) => { document.querySelector(`[data-for="${key}"]`).innerHTML = html; };
   fill("artists", stat("Played, no MBID", data.artists.missingMbid, "warn") + stat("Suggestions to review", data.artists.pendingSuggestions, "accent") + stat("Total", data.artists.total));
   fill("vinyl", stat("Holdings", data.vinyl.total) + stat("No album MBID", data.vinyl.missingAlbumMbid, "warn") + stat("No cover art", data.vinyl.missingCover, "warn"));
-  fill("albums", stat("No MBID", data.albums.missingMbid, "warn") + stat("Merged so far", data.albums.merged) + stat("Total", data.albums.total));
+  fill("albums", stat("No MBID", data.albums.missingMbid, "warn") + stat("Merged so far", data.albums.merged) + (data.albums.cachedYearsReady ? stat("Cached years ready", data.albums.cachedYearsReady, "accent") : "") + stat("Total", data.albums.total));
   fill("imports", stat("To review", data.imports.pending, "accent") + `<div class="stat"><span>Last import</span><b>${esc(fmtDate(data.imports.lastRun))}</b></div>`);
   fill("songs", stat("Live songs, no album yet", data.songs.liveTodo, "warn") + stat("Setlist-only songs", data.songs.setlistOnly) + stat("Total", data.songs.total));
+  const cov = data.coverage;
+  if (cov && cov.totalPlays) {
+    document.getElementById("coverage-section").hidden = false;
+    document.getElementById("cov-total").textContent = `${fmtNum(cov.totalPlays)} total plays`;
+    const rows = [
+      ["Artist MBID", cov.artistMbid, "/artists.html#missing"],
+      ["Album MBID", cov.albumMbid, "/albums.html#missing"],
+      ["Release year", cov.year, "/albums.html#types"],
+      ["Release type", cov.releaseType, "/albums.html#types"],
+      ["Cover art", cov.cover, "/albums.html#covers"],
+      ["Genres", cov.genre, "/genres.html"],
+      ["Track length", cov.length, "/songs.html#tracklists"],
+      ["On vinyl", cov.vinyl, "/vinyl.html"],
+      ["Heard live", cov.live, "/songs.html#live"],
+    ];
+    document.getElementById("cov-grid").innerHTML = rows.map(([label, n, href]) => {
+      const pct = (100 * n) / cov.totalPlays;
+      return `<a class="cov-item" href="${href}">
+        <div class="cov-head"><span>${label}</span><b>${pct.toFixed(1)}%</b></div>
+        <div class="cov-bar"><i class="${pct >= 90 ? "high" : ""}" style="width:${Math.min(100, pct).toFixed(1)}%"></i></div>
+        <div class="cov-sub">${fmtNum(n)} plays</div>
+      </a>`;
+    }).join("");
+  }
 }
 loadOverview();
 document.addEventListener("mc:changed", loadOverview);

@@ -122,7 +122,7 @@
   <nav class="jump" id="a-jump"></nav>
 
   <div id="s-todo">
-    <div class="sec"><h2>To sort out</h2><span class="meta" id="todo-meta"></span></div>
+    <div class="sec"><h2>To sort out</h2><span class="meta" id="todo-meta"></span><span class="spacer"></span><button class="small good" id="todo-queue-safe" hidden></button></div>
     <div class="kbd-help" id="todo-keys"><span><kbd>j</kbd>/<kbd>k</kbd> move</span><span><kbd>m</kbd> queue merge / fold / move</span><span><kbd>d</kbd> not the same / not a single / keep separate</span><span><kbd>a</kbd> queue selected id</span><span><kbd>r</kbd> none of these</span><span><kbd>f</kbd> find on MusicBrainz</span><span><kbd>x</kbd> not on MusicBrainz</span><span><kbd>o</kbd> fine as it is</span><span><kbd>s</kbd> skip</span></div>
     <div id="todo-lookup"></div>
     <div id="d-fixes"></div>
@@ -362,27 +362,48 @@ function section(body, title, note, items, render, keyOf = (it) => it.key) {
 function paintTodo() {
   const body = document.getElementById("a-todo"), items = wb.items;
   body.innerHTML = "";
+  const safeBtn = document.getElementById("todo-queue-safe");
   document.getElementById("todo-meta").textContent = wb.outstanding ? plural(wb.outstanding, "thing") : "";
   document.getElementById("todo-keys").style.display = wb.outstanding ? "" : "none";   // .kbd-help sets display, so hidden alone does nothing
-  if (!wb.outstanding) { body.innerHTML = `<p class="sec-note" id="todo-none"${fixRows().length ? " hidden" : ""}>Nothing flagged — look over the discography below.</p>`; return; }
+  if (!wb.outstanding) { safeBtn.hidden = true; body.innerHTML = `<p class="sec-note" id="todo-none"${fixRows().length ? " hidden" : ""}>Nothing flagged — look over the discography below.</p>`; return; }
   if (wb.leftAsIs) body.insertAdjacentHTML("beforeend", `<p class="sec-note">Marked reviewed with ${plural(wb.leftAsIs, "thing")} left as it is. Anything new turning up puts ${esc(wb.artist.name)} back in Needs work.</p>`);
   const KIND_ORDER = { edition: 0, possible: 1, variant: 2 };
   items.songGroups.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || b.plays - a.plays);
-  if (items.singles.length) section(body, "Singles filed as albums", "A lead single that became its own “album”. Folding one moves its plays to the album (its own copies of songs merge into the album's), and future plays of the single land there too.", items.singles, (x) => singleItem(x, { basket, keys }));
+  let sgList = null, msList = null, sgGroupList = null;
+  if (items.singles.length) sgList = section(body, "Singles filed as albums", "A lead single that became its own “album”. Folding one moves its plays to the album (its own copies of songs merge into the album's), and future plays of the single land there too.", items.singles, (x) => singleItem(x, { basket, keys }));
   if (items.albumGroups.length) section(body, "Versions of the same record", "", items.albumGroups, albumGroupItem);
-  if (items.missing.length) section(body, "Albums with no MusicBrainz id", "Owned and most played first. Suggestions come from the album-id sweep (Albums › Suggestions) — only a strong one arrives selected; Find… searches MusicBrainz now.", items.missing, (m) => albumSuggestItem(m, { basket, keys, profile: wb.albums[m.albumId], onResolved: () => loadArtist() }));
+  if (items.missing.length) msList = section(body, "Albums with no MusicBrainz id", "Owned and most played first. Suggestions come from the album-id sweep (Albums › Suggestions) — only a strong one arrives selected; Find… searches MusicBrainz now.", items.missing, (m) => albumSuggestItem(m, { basket, keys, profile: wb.albums[m.albumId], onResolved: () => loadArtist() }));
   if (items.flags.length) section(body, "MusicBrainz says something's off", "", items.flags, flagItem, (f) => `fl:${f.albumId}`);
   if (items.songGroups.length) {
     const head = document.createElement("div");
     head.innerHTML = `<div class="chips" data-role="kinds" style="margin-top:14px">${["all", "edition", "variant", "possible"].map((k) => `<button class="chip filter-chip" data-k="${k}" aria-pressed="${k === "all"}">${k === "all" ? "All songs" : KIND_TEXT[k][0]} <span class="meta">${k === "all" ? items.songGroups.length : items.songGroups.filter((g) => g.kind === k).length}</span></button>`).join("")}</div>`;
     body.appendChild(head);
-    const groupList = section(body, "Song duplicates", "Ticked only where it's the same recording on the same album. Merging keeps every play, show and spelling; any merge can be undone.", items.songGroups, (g) => songGroupItem(g, { basket, keys }));
+    sgGroupList = section(body, "Song duplicates", "Ticked only where it's the same recording on the same album. Merging keeps every play, show and spelling; any merge can be undone.", items.songGroups, (g) => songGroupItem(g, { basket, keys }));
     head.querySelectorAll("[data-k]").forEach((b) => b.addEventListener("click", () => {
       head.querySelectorAll("[data-k]").forEach((x) => x.setAttribute("aria-pressed", x === b));
-      groupList.querySelectorAll(".review-item").forEach((el) => { el.hidden = b.dataset.k !== "all" && el.dataset.kind !== b.dataset.k; });
+      sgGroupList.querySelectorAll(".review-item").forEach((el) => { el.hidden = b.dataset.k !== "all" && el.dataset.kind !== b.dataset.k; });
     }));
   }
   if (items.placement.length) section(body, "Songs filed under the wrong album", "", items.placement, placementItem);
+  const safeQueueBtns = () => [
+    ...(sgList ? [...sgList.querySelectorAll(".review-item[data-safe='1']:not(.done):not(.queued)")].map((el) => el.querySelector("[data-key='m']")) : []),
+    ...(msList ? [...msList.querySelectorAll(".review-item:not(.done):not(.queued)")].filter((el) => el.querySelector(".sugg input[type=radio]:checked")).map((el) => el.querySelector("[data-key='a']")) : []),
+    ...(sgGroupList ? [...sgGroupList.querySelectorAll(".review-item[data-kind='edition']:not(.done):not(.queued)")].filter((el) => el.querySelector("input[type=checkbox]:checked")).map((el) => el.querySelector("[data-key='m']")) : []),
+  ].filter(Boolean);
+  const refreshSafeBtn = () => {
+    const n = safeQueueBtns().length;
+    safeBtn.hidden = !n;
+    safeBtn.textContent = `Queue all safe (${fmtNum(n)})`;
+    safeBtn.disabled = !n;
+  };
+  safeBtn.onclick = () => {
+    const btns = safeQueueBtns();
+    if (!btns.length) return;
+    btns.forEach((b) => b.click());
+    refreshSafeBtn();
+    toast(`${plural(btns.length, "safe change")} queued — Review & apply checks each one first`);
+  };
+  refreshSafeBtn();
 }
 
 // -- Discography: every album as a card; clicking one opens its edit panel under that row --------

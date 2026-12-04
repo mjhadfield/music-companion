@@ -21,7 +21,7 @@ import requests
 
 from common import load_env
 
-USER_AGENT = "MusicCompanionMaintenance/1.0 (mikehadfield89@gmail.com)"
+USER_AGENT = "MusicCompanionMaintenance/1.0 (https://github.com/mjhadfield/music-companion)"
 BASE_URL = "https://api.discogs.com"
 MIN_INTERVAL_SECONDS = 2.6         # ~23/min, under the 25/min unauthenticated limit
 MIN_INTERVAL_WITH_TOKEN = 1.1       # ~54/min, under the 60/min limit with a token
@@ -29,6 +29,7 @@ TIMEOUT_SECONDS = 15
 
 _lock = threading.Lock()
 _last = 0.0
+_SESSION = requests.Session()
 
 
 class DiscogsError(RuntimeError):
@@ -62,7 +63,7 @@ def _get(path: str, params: dict | None = None) -> dict | None:
     """GET a JSON resource, throttled, backing off on 429. None for a 404."""
     for attempt in range(3):
         _throttle()
-        resp = requests.get(f"{BASE_URL}{path}", params=params, headers=_headers(), timeout=TIMEOUT_SECONDS)
+        resp = _SESSION.get(f"{BASE_URL}{path}", params=params, headers=_headers(), timeout=TIMEOUT_SECONDS)
         if resp.status_code == 404:
             return None
         if resp.status_code == 401:

@@ -36,6 +36,12 @@ def fake_jpeg(width: int) -> bytes:
 
 class CoverStepTests(unittest.TestCase):
     def setUp(self):
+        self._orig_covers = (covers.COVERS_DIR, covers.PENDING_DIR, covers.REMOVED_DIR)
+        self._covers_tmp = Path(tempfile.mkdtemp()) / "covers"
+        covers.COVERS_DIR = self._covers_tmp
+        covers.PENDING_DIR = self._covers_tmp / ".pending"
+        covers.REMOVED_DIR = self._covers_tmp / ".removed"
+        assert covers.COVERS_DIR.resolve() != (covers.ROOT / "data" / "covers").resolve()
         if DB_PATH.exists():
             DB_PATH.unlink()
         for d in (covers.COVERS_DIR, covers.PENDING_DIR, covers.REMOVED_DIR):
@@ -78,6 +84,7 @@ class CoverStepTests(unittest.TestCase):
     def tearDown(self):
         covers.caa_front = self._real
         self.conn.close()
+        covers.COVERS_DIR, covers.PENDING_DIR, covers.REMOVED_DIR = self._orig_covers
 
     def _status(self, album_id):
         return self.conn.execute("SELECT cover_status FROM albums WHERE id = ?", (album_id,)).fetchone()[0]

@@ -31,21 +31,32 @@ function renderArtist(id) {
   // their albums (credited, played or owned), most played first
   // until a Publish brings typed albums (the column, and the fill applied), everything's an album
   const typed = hasColumn("albums", "release_type") && query(`SELECT 1 FROM albums WHERE release_type IS NOT NULL LIMIT 1`).length > 0;
+  const hasParts = hasTable("album_parts");
   const albums = query(`
     SELECT al.id, al.title, al.year, al.cover_status, al.cover_updated_at, ${typed ? "al.release_type" : "NULL AS release_type"},
-      (SELECT count(*) FROM scrobbles s WHERE s.album_id = al.id) AS plays,
+      (SELECT count(*) FROM scrobbles s WHERE s.album_id = al.id${hasParts ? " OR s.album_id IN (SELECT part_album_id FROM album_parts WHERE album_id = al.id)" : ""}) AS plays,
       (SELECT count(*) FROM vinyl_holdings v WHERE v.album_id = al.id) AS vinyl
     FROM album_artists aa JOIN albums al ON al.id = aa.album_id WHERE aa.artist_id = ?`, [id]).filter((a) => a.plays || a.vinyl);
   albums.sort((a, b) => b.plays - a.plays);
   const albumIds = new Set(albums.map((a) => a.id));
   const covers = albums.filter((a) => a.cover_status === "ok").slice(0, 4);
 
-  const songs = query(`
+  const rawSongs = query(`
     SELECT so.id, so.title, al.title AS album, count(*) AS plays
     FROM scrobbles s JOIN songs so ON so.id = s.song_id LEFT JOIN albums al ON al.id = so.album_id
     WHERE s.artist_id = ? GROUP BY so.id ORDER BY plays DESC`, [id]);
-  const liveCount = {};
-  for (const r of query(`SELECT ss.song_id, count(DISTINCT ss.setlist_id) AS n FROM setlist_songs ss JOIN songs so ON so.id = ss.song_id WHERE so.artist_id = ? GROUP BY ss.song_id`, [id])) liveCount[r.song_id] = r.n;
+  const rawLive = {};
+  for (const r of query(`SELECT ss.song_id, count(DISTINCT ss.setlist_id) AS n FROM setlist_songs ss JOIN songs so ON so.id = ss.song_id WHERE so.artist_id = ? GROUP BY ss.song_id`, [id])) rawLive[r.song_id] = r.n;
+  const songsByKey = new Map();
+  for (const r of rawSongs) {
+    const k = trackKey(r.title) || `id:${r.id}`;
+    const g = songsByKey.get(k) || { id: r.id, title: r.title, album: r.album, plays: 0, live: 0 };
+    g.plays += r.plays;
+    g.live += rawLive[r.id] || 0;
+    if (!songsByKey.has(k)) songsByKey.set(k, g);
+  }
+  const songs = [...songsByKey.values()].sort((a, b) => b.plays - a.plays);
+  const liveCount = Object.fromEntries(songs.filter((s) => s.live).map((s) => [s.id, s.live]));
 
   const shows = query(`
     SELECT sl.id, sl.event_date, sl.tour_name, v.name AS venue, v.city, v.id AS venue_id,
@@ -54,7 +65,7 @@ function renderArtist(id) {
   const records = loadCollection().filter((r) => r.artist_id === id || albumIds.has(r.album_id) || r.parts.some((x) => albumIds.has(x.album_id))).sort((a, b) => (a.year || 9999) - (b.year || 9999));
 
   // similar artists: the most of their genres in common, rarer genres counting for more; ones you've played
-  const myGenres = query(`SELECT genre_id FROM artist_genres WHERE artist_id = ?`, [id]).map((r) => r.genre_id);
+  const myGenres = hasTable("artist_genres") ? query(`SELECT genre_id FROM artist_genres WHERE artist_id = ?`, [id]).map((r) => r.genre_id) : [];
   let similar = [];
   if (myGenres.length) {
     const marks = myGenres.map(() => "?").join(",");
@@ -69,8 +80,11 @@ function renderArtist(id) {
     similar.forEach((a) => { const g = String(a.gids).split(",").map(Number); a.shared = g.length; a.score = g.reduce((n, x) => n + Math.log(1 + total / (artistsWith[x] || 1)), 0); });
     similar.sort((a, b) => b.score - a.score || b.plays - a.plays);
     similar = similar.slice(0, 8);
-    similar.forEach((a) => { a.cover = query(`SELECT al.id, al.cover_status, al.cover_updated_at, al.title FROM scrobbles s JOIN albums al ON al.id = s.album_id
-      WHERE s.artist_id = ? AND al.cover_status = 'ok' GROUP BY al.id ORDER BY count(*) DESC LIMIT 1`, [a.id])[0]; });
+    const faces = artistFaces();
+    similar.forEach((a) => {
+      const f = faces[a.id];
+      a.cover = f ? { id: f.id, cover_updated_at: f.v, title: a.name } : null;
+    });
   }
 
   const st = artistPageState;
@@ -82,15 +96,21 @@ function renderArtist(id) {
       <span class="ap-plays">${apFmt(s.plays)}</span>
       <i class="ap-bar" style="--w:${(s.plays / maxSong).toFixed(3)}"></i>
     </li>`).join("");
-  const discoAll = [...albums].sort(st.discoSort === "year" ? (a, b) => (a.year || 9999) - (b.year || 9999) || b.plays - a.plays : (a, b) => b.plays - a.plays);
   const isMain = (a) => !typed || DISCO_MAIN.has(a.release_type);
-  const disco = discoAll.filter(isMain);
-  const moreGroups = DISCO_MORE.map(([k, label]) => [label, discoAll.filter((a) => !isMain(a) && (a.release_type || "other") === k)]).filter(([, list]) => list.length);
-  const discoTiles = (list) => `<div class="ar-disco${list === disco ? "" : " ar-disco-sm"}">${list.map((a) => `<a href="#/album/${a.id}" title="${esc(a.title)}">${apCover(a.id, a.cover_status, a.cover_updated_at, a.title, "ap-more-art")}
+  const discoTiles = (list, isPrimary) => `<div class="ar-disco${isPrimary ? "" : " ar-disco-sm"}">${list.map((a) => `<a href="#/album/${a.id}" title="${esc(a.title)}">${apCover(a.id, a.cover_status, a.cover_updated_at, a.title, "ap-more-art")}
     <b>${esc(a.title)}</b><span class="subtle">${a.vinyl ? `<span class="vinyl-dot" title="On vinyl">●</span> ` : ""}${a.plays ? `${apFmt(a.plays)} plays` : "not played"}</span>${a.year || a.release_type === "ep" || a.release_type === "live"
       ? `<span class="subtle">${[a.year, { ep: "EP", live: "Live" }[a.release_type]].filter(Boolean).join(" · ")}</span>` : ""}</a>`).join("")}</div>`;
-  const moreCount = moreGroups.reduce((n, [, list]) => n + list.length, 0);
-  const moreHtml = moreGroups.map(([label, list]) => `${disco.length || moreGroups.length > 1 ? `<h3 class="ar-rel-h">${label} <span class="subtle">${list.length}</span></h3>` : ""}${discoTiles(list)}`).join("");
+  const renderDiscoBody = () => {
+    const discoAll = [...albums].sort(st.discoSort === "year" ? (a, b) => (a.year || 9999) - (b.year || 9999) || b.plays - a.plays : (a, b) => b.plays - a.plays);
+    const disco = discoAll.filter(isMain);
+    const moreGroups = DISCO_MORE.map(([k, label]) => [label, discoAll.filter((a) => !isMain(a) && (a.release_type || "other") === k)]).filter(([, list]) => list.length);
+    const moreCount = moreGroups.reduce((n, [, list]) => n + list.length, 0);
+    const moreHtml = moreGroups.map(([label, list]) => `${disco.length || moreGroups.length > 1 ? `<h3 class="ar-rel-h">${label} <span class="subtle">${list.length}</span></h3>` : ""}${discoTiles(list, false)}`).join("");
+    return `${disco.length ? discoTiles(disco, true) : moreHtml}${disco.length && moreCount ? `<details class="ar-rel"${st.discoMore ? " open" : ""}>
+      <summary>Singles, compilations &amp; more <span class="subtle">${moreGroups.map(([label, list]) => `${list.length} ${label.toLowerCase()}`).join(" · ")}</span></summary>
+      ${moreHtml}
+    </details>` : ""}`;
+  };
   const kpi = (value, label, cls = "") => `<div class="ap-kpi ${cls}"><b>${value}</b><span>${esc(label)}</span></div>`;
   const span = shows.length ? `${shows[shows.length - 1].event_date.slice(0, 4)}${shows[0].event_date.slice(0, 4) !== shows[shows.length - 1].event_date.slice(0, 4) ? `–${shows[0].event_date.slice(0, 4)}` : ""}` : "";
 
@@ -132,11 +152,7 @@ function renderArtist(id) {
           ${albums.length ? `<section class="ap-card">
             <div class="ap-head"><h2>Discography</h2><div class="ar-sort">${[["plays", "Most played"], ["year", "By year"]].map(([k, t]) =>
               `<button data-disco="${k}" aria-pressed="${st.discoSort === k}">${t}</button>`).join("")}</div></div>
-            ${disco.length ? discoTiles(disco) : moreHtml}
-            ${disco.length && moreCount ? `<details class="ar-rel"${st.discoMore ? " open" : ""}>
-              <summary>Singles, compilations &amp; more <span class="subtle">${moreGroups.map(([label, list]) => `${list.length} ${label.toLowerCase()}`).join(" · ")}</span></summary>
-              ${moreHtml}
-            </details>` : ""}
+            <div data-role="disco-body">${renderDiscoBody()}</div>
           </section>` : ""}
 
           ${shows.length ? `<section class="ap-card" id="ar-live">
@@ -172,9 +188,22 @@ function renderArtist(id) {
       </section>` : ""}
     </div>`;
 
-  app.querySelectorAll("[data-song]").forEach((el) => el.addEventListener("click", () => { location.hash = `#/song/${el.dataset.song}`; }));
-  app.querySelector("[data-act='songs']")?.addEventListener("click", () => { st.songsAll = !st.songsAll; renderArtist(id); });
-  app.querySelectorAll("[data-disco]").forEach((b) => b.addEventListener("click", () => { st.discoSort = b.dataset.disco; renderArtist(id); }));
+  app.querySelector(".ar-songs")?.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-song]");
+    if (el) location.hash = `#/song/${el.dataset.song}`;
+  });
+  app.querySelector("[data-act='songs']")?.addEventListener("click", (e) => {
+    st.songsAll = !st.songsAll;
+    app.querySelector(".ar-songs").innerHTML = songRows(songs.slice(0, st.songsAll ? songs.length : 10));
+    e.currentTarget.textContent = st.songsAll ? "Show the top 10" : `Show all ${apFmt(songs.length)}`;
+  });
+  app.querySelectorAll("[data-disco]").forEach((b) => b.addEventListener("click", () => {
+    st.discoSort = b.dataset.disco;
+    app.querySelectorAll("[data-disco]").forEach((btn) => btn.setAttribute("aria-pressed", String(btn.dataset.disco === st.discoSort)));
+    const body = app.querySelector("[data-role='disco-body']");
+    body.innerHTML = renderDiscoBody();
+    body.querySelector(".ar-rel")?.addEventListener("toggle", (e) => { st.discoMore = e.target.open; });
+  }));
   app.querySelector(".ar-rel")?.addEventListener("toggle", (e) => { st.discoMore = e.target.open; });
   app.querySelectorAll("[data-scroll]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); document.getElementById(a.dataset.scroll)?.scrollIntoView({ behavior: "smooth" }); }));
 
@@ -203,7 +232,7 @@ function aboutFactsHtml(a) {
 }
 const ABOUT_CHIPS = ["Wikipedia", "Official site", "Bandcamp"];
 function aboutLinkChips(a) {
-  const links = a.links_json ? JSON.parse(a.links_json) : {};
+  const links = jsonOr(a.links_json, {});
   if (a.wiki_url) links.Wikipedia = a.wiki_url;
   return ABOUT_CHIPS.filter((k) => links[k]).map((k) => `<a class="ap-chip" href="${esc(links[k])}" target="_blank" rel="noopener">${esc(k)} ↗</a>`).join("");
 }

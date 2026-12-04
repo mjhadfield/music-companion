@@ -45,14 +45,11 @@ const ARTIST_HAS = { vinyl: "On vinyl", live: "Seen live", notlive: "Not seen li
 function artistsBase() {
   if (browseCache.db !== db) Object.assign(browseCache, { db, artists: null, songs: null });
   if (browseCache.artists) return browseCache.artists;
-  const plays = {}, vinyl = {}, shows = {}, faces = {}, genres = {};
+  const plays = {}, vinyl = {}, shows = {}, genres = {};
+  const faces = artistFaces();
   for (const r of query(`SELECT artist_id, count(*) AS c, min(played_at) AS first, max(played_at) AS last FROM scrobbles GROUP BY artist_id`)) plays[r.artist_id] = r;
   for (const r of query(`SELECT aa.artist_id, count(DISTINCT v.id) AS c FROM vinyl_holdings v JOIN album_artists aa ON aa.album_id = v.album_id GROUP BY aa.artist_id`)) vinyl[r.artist_id] = r.c;
   for (const r of query(`SELECT artist_id, count(*) AS c FROM setlists GROUP BY artist_id`)) shows[r.artist_id] = r.c;
-  for (const r of query(`SELECT s.artist_id, s.album_id, al.cover_updated_at, count(*) AS c FROM scrobbles s JOIN albums al ON al.id = s.album_id WHERE al.cover_status = 'ok' GROUP BY s.artist_id, s.album_id`)) {
-    if (!faces[r.artist_id] || r.c > faces[r.artist_id].c) faces[r.artist_id] = { id: r.album_id, v: r.cover_updated_at, c: r.c };
-  }
-  for (const r of query(`SELECT aa.artist_id, al.id, al.cover_updated_at FROM album_artists aa JOIN albums al ON al.id = aa.album_id WHERE al.cover_status = 'ok'`)) faces[r.artist_id] ||= { id: r.id, v: r.cover_updated_at, c: 0 };
   if (hasTable("artist_genres")) {
     for (const r of query(`SELECT ag.artist_id, ge.name FROM artist_genres ag JOIN genres ge ON ge.id = ag.genre_id ORDER BY ag.albums DESC${agVotesOrder("ag")}`)) (genres[r.artist_id] ||= []).push(r.name);
   }
@@ -97,6 +94,14 @@ function renderArtistsBrowse() {
   const firstYearMin = rows.reduce((m, a) => (a.firstYear && (!m || a.firstYear < m) ? a.firstYear : m), null);
   const hidden = wk !== "all" && (st.genre || st.has.size || st.firstYear || q) ? artistsBase().filter((a) => !a.p && pass(a)).length : 0;
 
+  const artistCard = (a) => `
+        <a class="al-card" href="#/artist/${a.id}">${move(a)}
+          ${a.face ? `<img class="al-art" src="${esc(coverUrl(a.face.id, a.face.v))}" alt="" loading="lazy" />` : `<div class="al-art ap-noart">${esc(a.name.replace(/^the\s+/i, "").slice(0, 1))}</div>`}
+          <b>${esc(a.name)}</b>
+          <span class="al-meta"><span class="ab-pc">${a.p ? `${apFmt(a.p)}<span class="ab-pw"> ${a.p === 1 ? "play" : "plays"}${windowTail(wk, st)}</span>` : "not played"}</span>${abIcons(a.vinyl, a.shows, `Seen live ${a.shows}×`)}</span>
+          ${a.genres.length ? `<span class="al-artist">${esc(a.genres.slice(0, 2).map(genreName).join(" · "))}</span>` : ""}
+        </a>`;
+
   app.classList.add("wide");
   app.innerHTML = `
     <div class="al ab">
@@ -119,18 +124,17 @@ function renderArtistsBrowse() {
       </details>
       ${charted && shown.length ? windowLegend(win) : ""}
       ${windowHiddenNote(hidden, st.genre ? `${genreName(st.genre)} artists` : "artists", win, st)}
-      <div class="al-wall ab-wall">${shown.slice(0, st.shown).map((a) => `
-        <a class="al-card" href="#/artist/${a.id}">${move(a)}
-          ${a.face ? `<img class="al-art" src="${esc(coverUrl(a.face.id, a.face.v))}" alt="" loading="lazy" />` : `<div class="al-art ap-noart">${esc(a.name.replace(/^the\s+/i, "").slice(0, 1))}</div>`}
-          <b>${esc(a.name)}</b>
-          <span class="al-meta"><span class="ab-pc">${a.p ? `${apFmt(a.p)}<span class="ab-pw"> ${a.p === 1 ? "play" : "plays"}${windowTail(wk, st)}</span>` : "not played"}</span>${abIcons(a.vinyl, a.shows, `Seen live ${a.shows}×`)}</span>
-          ${a.genres.length ? `<span class="al-artist">${esc(a.genres.slice(0, 2).map(genreName).join(" · "))}</span>` : ""}
-        </a>`).join("") || `<div class="empty">No artists match.</div>`}</div>
+      <div class="al-wall ab-wall">${shown.slice(0, st.shown).map(artistCard).join("") || `<div class="empty">No artists match.</div>`}</div>
       ${shown.length > st.shown ? `<div class="al-more"><button class="coll-btn" data-act="show-more">Show ${Math.min(120, shown.length - st.shown)} more</button>
         <span class="subtle">showing ${apFmt(st.shown)} of ${apFmt(shown.length)}</span></div>` : ""}
     </div>`;
   wireWindowSeg(st, renderArtistsBrowse);
-  wireBrowse(st, renderArtistsBrowse, { has: (v) => (st.has.has(v) ? st.has.delete(v) : (v === "live" && st.has.delete("notlive"), v === "notlive" && st.has.delete("live"), st.has.add(v))) });
+  wireBrowse(st, renderArtistsBrowse, { has: (v) => (st.has.has(v) ? st.has.delete(v) : (v === "live" && st.has.delete("notlive"), v === "notlive" && st.has.delete("live"), st.has.add(v))) }, () => {
+    const prev = st.shown;
+    st.shown += 120;
+    app.querySelector(".ab-wall").insertAdjacentHTML("beforeend", shown.slice(prev, st.shown).map(artistCard).join(""));
+    updateShowMore(st, shown.length, 120);
+  });
 }
 
 // ---------------------------------------------------------------------
@@ -220,10 +224,23 @@ function renderSongsBrowse() {
   const versionChips = browseChips(rows, pass, "version", (s) => s.version, st);
   const hasChips = browseChips(rows, pass, "has", (s) => [s.shows ? "live" : "notlive", s.vinyl ? "vinyl" : null, s.shows && !s.plays ? "unplayed" : null], st,
     { sort: "none", label: (k) => SONG_HAS[k], on: (k) => st.has.has(k) });
+  if (wk !== "all" || st.range) {
+    const unplayedN = songsBase().filter((s) => pass(s, "has") && s.shows && !s.plays).length;
+    if (unplayedN) hasChips.chips += `<button class="al-chip${st.has.has("unplayed") ? " on" : ""}" data-chip="has" data-val="unplayed">${esc(SONG_HAS.unplayed)} <i>${apFmt(unplayedN)}</i></button>`;
+  }
   const activeText = [st.genre && genreName(st.genre), st.decade, st.version, ...[...st.has].map((h) => SONG_HAS[h])].filter(Boolean);
   const plays = shown.reduce((n, s) => n + s.p, 0);
   const max = Math.max(1, ...shown.map((s) => s.p));
   const hidden = wk !== "all" && (st.genre || st.decade || st.version || st.has.size || q) ? songsBase().filter((x) => !x.p && pass(x)).length : 0;
+
+  const songRow = (s, i) => `
+        <li><a href="#/song/${s.id}">
+          <span class="ab-pos"><b>${i + 1}</b>${move(s)}</span>
+          ${s.album_id ? apCover(s.album_id, s.cover_status, s.cover_updated_at, s.album, "ab-thumb") : `<div class="ab-thumb ap-noart">${esc(s.title.slice(0, 1))}</div>`}
+          <span class="ab-tt"><b><span class="ab-name">${esc(s.title)}</span>${s.version !== "Studio" ? `<i class="ab-tag">${esc(s.version)}</i>` : ""}${abIcons(s.vinyl, s.shows, `Heard live at ${plural(s.shows, "show")}`)}</b>
+            <span>${esc(s.artist)}${s.album ? ` · ${esc(s.album)}` : ""}${s.year ? ` (${s.year})` : ""}${s.length ? ` · ${fmtLength(s.length)}` : ""}</span></span>
+          <span class="ab-meter"><span class="ab-n">${s.p ? apFmt(s.p) : "—"}</span><span class="ab-track"><i style="--w:${(s.p / max).toFixed(4)}"></i></span></span>
+        </a></li>`;
 
   app.classList.add("wide");
   app.innerHTML = `
@@ -247,14 +264,7 @@ function renderSongsBrowse() {
       </details>
       ${charted && shown.length ? windowLegend(win) : ""}
       ${windowHiddenNote(hidden, st.genre ? `${genreName(st.genre)} songs` : "songs", win, st)}
-      <ol class="ab-songs">${shown.slice(0, st.shown).map((s, i) => `
-        <li><a href="#/song/${s.id}">
-          <span class="ab-pos"><b>${i + 1}</b>${move(s)}</span>
-          ${s.album_id ? apCover(s.album_id, s.cover_status, s.cover_updated_at, s.album, "ab-thumb") : `<div class="ab-thumb ap-noart">${esc(s.title.slice(0, 1))}</div>`}
-          <span class="ab-tt"><b><span class="ab-name">${esc(s.title)}</span>${s.version !== "Studio" ? `<i class="ab-tag">${esc(s.version)}</i>` : ""}${abIcons(s.vinyl, s.shows, `Heard live at ${plural(s.shows, "show")}`)}</b>
-            <span>${esc(s.artist)}${s.album ? ` · ${esc(s.album)}` : ""}${s.year ? ` (${s.year})` : ""}${s.length ? ` · ${fmtLength(s.length)}` : ""}</span></span>
-          <span class="ab-meter"><span class="ab-n">${s.p ? apFmt(s.p) : "—"}</span><span class="ab-track"><i style="--w:${(s.p / max).toFixed(4)}"></i></span></span>
-        </a></li>`).join("") || `<div class="empty">No songs match.</div>`}</ol>
+      <ol class="ab-songs">${shown.slice(0, st.shown).map(songRow).join("") || `<div class="empty">No songs match.</div>`}</ol>
       ${shown.length > st.shown ? `<div class="al-more"><button class="coll-btn" data-act="show-more">Show ${Math.min(200, shown.length - st.shown)} more</button>
         <span class="subtle">showing ${apFmt(st.shown)} of ${apFmt(shown.length)}</span></div>` : ""}
     </div>`;
@@ -263,9 +273,15 @@ function renderSongsBrowse() {
     has: (v) => {
       if (st.has.has(v)) return st.has.delete(v);
       if (v === "live" || v === "unplayed") st.has.delete("notlive");
+      if (v === "unplayed") { st.win = "all"; st.range = null; }
       if (v === "notlive") { st.has.delete("live"); st.has.delete("unplayed"); }
       st.has.add(v);
     },
+  }, () => {
+    const prev = st.shown;
+    st.shown += 200;
+    app.querySelector(".ab-songs").insertAdjacentHTML("beforeend", shown.slice(prev, st.shown).map((s, i) => songRow(s, prev + i)).join(""));
+    updateShowMore(st, shown.length, 200);
   });
 }
 
@@ -386,8 +402,19 @@ function wireWindowSeg(st, rerender) {
   app.querySelector("[data-act='clear-range']")?.addEventListener("click", () => { st.range = null; st.shown = st.pageSize; rerender(); });
 }
 
+function updateShowMore(st, total, step) {
+  const wrap = app.querySelector(".al-more");
+  if (!wrap) return;
+  if (st.shown >= total) {
+    wrap.remove();
+    return;
+  }
+  wrap.querySelector("[data-act='show-more']").textContent = `Show ${Math.min(step, total - st.shown)} more`;
+  wrap.querySelector(".subtle").textContent = `showing ${apFmt(st.shown)} of ${apFmt(total)}`;
+}
+
 // the controls both pages share
-function wireBrowse(st, rerender, toggles = {}) {
+function wireBrowse(st, rerender, toggles = {}, onShowMore = null) {
   app.querySelector(".al-facets").addEventListener("toggle", (e) => { st.filtersOpen = e.target.open; });
   app.querySelectorAll("[data-chip]").forEach((b) => b.addEventListener("click", () => {
     const k = b.dataset.chip, v = b.dataset.val;
@@ -396,7 +423,11 @@ function wireBrowse(st, rerender, toggles = {}) {
   }));
   app.querySelectorAll("[data-more]").forEach((b) => b.addEventListener("click", () => { st.more[b.dataset.more] = !st.more[b.dataset.more]; rerender(); }));
   app.querySelector("[data-act='all-genres']")?.addEventListener("click", () => { st.genre = null; rerender(); });
-  app.querySelector("[data-act='show-more']")?.addEventListener("click", () => { st.shown += st.pageSize === 100 ? 200 : 120; rerender(); });
+  app.querySelector("[data-act='show-more']")?.addEventListener("click", () => {
+    if (onShowMore) return onShowMore();
+    st.shown += st.pageSize === 100 ? 200 : 120;
+    rerender();
+  });
   document.getElementById("al-sort").addEventListener("change", (e) => { st.sort = e.target.value; st.shown = st.pageSize; rerender(); });
   wireSearchInput("al-search", st, () => { st.shown = st.pageSize; rerender(); });
 }

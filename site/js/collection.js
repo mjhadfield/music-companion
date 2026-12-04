@@ -163,7 +163,7 @@ function secsOf(text) {
   const p = String(text || "").trim().split(":").map(Number);
   return p.length >= 2 && p.every((x) => Number.isFinite(x)) ? p.reduce((a, x) => a * 60 + x, 0) : null;
 }
-// Last.fm never counts a play of a track of 30 seconds or less -- it can't show a play, however often it's heard
+// Historical Last.fm never counted a play of 30 seconds or less; ListenBrainz counts short tracks
 const TOO_SHORT_SECS = 30;
 const fmtLength = (ms) => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 function fmtDuration(ms) {
@@ -531,7 +531,7 @@ function recTileHtml(r, { details = false } = {}) {
 
 function relativeDay(iso) {
   if (!iso) return "";
-  const d = new Date(iso), days = Math.floor((Date.now() - d.getTime()) / 86400000);
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(iso) ? `${iso}T12:00:00` : iso), days = Math.floor((Date.now() - d.getTime()) / 86400000);
   if (days <= 0) return "today";
   if (days === 1) return "yesterday";
   if (days < 7) return `${days} days ago`;
@@ -573,10 +573,18 @@ function renderList(host, groups) {
 
 // Shelf: spines filed A-Z by artist, each in its cover's own dominant colour.
 const spineColours = (() => { try { return JSON.parse(localStorage.getItem("mc-spines") || "{}"); } catch { return {}; } })();
+let spineSaveTimer = null;
+function scheduleSpineSave() {
+  clearTimeout(spineSaveTimer);
+  spineSaveTimer = setTimeout(() => {
+    try { localStorage.setItem("mc-spines", JSON.stringify(spineColours)); } catch { /* storage full or blocked -- recompute next time */ }
+  }, 250);
+}
 function spineColourFor(r, el) {
-  const key = `${r.album_id}@${r.cover_updated_at || ""}`; // a replaced cover gets its colour worked out again
+  const key = r.cover_file ? `f:${r.cover_file}` : `${r.album_id}@${r.cover_updated_at || ""}`; // a replaced cover gets its colour worked out again
   if (spineColours[key]) { el.style.setProperty("--spine", spineColours[key]); return; }
-  if (r.cover_status !== "ok") return;
+  const src = r.cover_file ? `public/covers/${r.cover_file}` : r.cover_status === "ok" ? coverUrl(r.album_id, r.cover_updated_at) : null;
+  if (!src) return;
   const img = new Image();
   img.onload = () => {
     try {
@@ -588,10 +596,10 @@ function spineColourFor(r, el) {
       const col = `rgb(${Math.round(R / n)}, ${Math.round(G / n)}, ${Math.round(B / n)})`;
       spineColours[key] = col;
       el.style.setProperty("--spine", col);
-      try { localStorage.setItem("mc-spines", JSON.stringify(spineColours)); } catch { /* storage full or blocked -- just recompute next time */ }
+      scheduleSpineSave();
     } catch { /* cross-origin or decode issue: keep the default spine */ }
   };
-  img.src = coverUrl(r.album_id, r.cover_updated_at);
+  img.src = src;
 }
 function renderShelf(host, list) {
   let letter = null;
@@ -844,7 +852,7 @@ function recordDetailHtml(r, all) {
   const pressedBy = companies.filter((c) => /pressed by|manufactured by|made by/i.test(c.role || "")).map((c) => `${c.role}: ${c.name}`);
   const pressingYear = r.pressing_year || (r.released || "").slice(0, 4);
   const pressKind = r.reissue ? r.reissueWord : "original press";
-  const fmtDate = (s) => (s ? new Date(s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "");
+  const fmtDate = (s) => (s ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T12:00:00` : s).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "");
   const top = songs[0]?.plays ? songs[0] : null;
   return `
     <div class="rd-head">

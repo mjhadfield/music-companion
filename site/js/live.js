@@ -49,23 +49,19 @@ function liveData() {
   const places = livePlaces(venues);
   sets.forEach((s) => { s.place = places[s.venue_id] || { id: 0, name: "Unknown venue", city: s.city, country: s.country }; });
 
-  // each artist's face: their most played album with a cover, else a covered album of theirs
+  // each artist's face (shared cache), and play counts for acts seen live
   const artistIds = [...new Set(sets.map((s) => s.artist_id))];
   const marks = artistIds.map(() => "?").join(",");
-  const faces = {}, plays = {};
-  for (const r of query(`SELECT s.artist_id, s.album_id, al.cover_updated_at, count(*) AS c FROM scrobbles s JOIN albums al ON al.id = s.album_id
-      WHERE al.cover_status = 'ok' AND s.artist_id IN (${marks}) GROUP BY s.artist_id, s.album_id`, artistIds)) {
-    if (!faces[r.artist_id] || r.c > faces[r.artist_id].c) faces[r.artist_id] = { id: r.album_id, v: r.cover_updated_at, c: r.c };
+  const faces = artistFaces(), plays = {};
+  if (artistIds.length) {
+    for (const r of query(`SELECT artist_id, count(*) AS c, min(played_at) AS first FROM scrobbles WHERE artist_id IN (${marks}) GROUP BY artist_id`, artistIds)) plays[r.artist_id] = r;
   }
-  for (const r of query(`SELECT aa.artist_id, al.id, al.cover_updated_at FROM album_artists aa JOIN albums al ON al.id = aa.album_id
-      WHERE al.cover_status = 'ok' AND aa.artist_id IN (${marks})`, artistIds)) faces[r.artist_id] ||= { id: r.id, v: r.cover_updated_at, c: 0 };
-  for (const r of query(`SELECT artist_id, count(*) AS c, min(played_at) AS first FROM scrobbles WHERE artist_id IN (${marks}) GROUP BY artist_id`, artistIds)) plays[r.artist_id] = r;
 
   // nights: every set on a day
   const byDate = new Map();
   for (const s of sets) (byDate.get(s.date) || byDate.set(s.date, []).get(s.date)).push(s);
   const events = [...byDate.entries()].map(([date, list]) => {
-    list.sort((a, b) => b.songs - a.songs || a.artist.localeCompare(b.artist));  // the longest set first: usually the headliner
+    list.sort((a, b) => b.songs - a.songs || (plays[b.artist_id]?.c || 0) - (plays[a.artist_id]?.c || 0) || a.artist.localeCompare(b.artist));  // longest set first (most-played artist breaks 0-song ties)
     const tally = {};
     list.forEach((s) => { tally[s.place.id] = (tally[s.place.id] || 0) + 1; });
     const place = list.find((s) => String(s.place.id) === Object.entries(tally).sort((a, b) => b[1] - a[1])[0][0]).place;
@@ -171,7 +167,14 @@ function renderLiveHub() {
     else if (st.view === "artists") host.innerHTML = liveArtistsHtml(L, sets, st);
     else if (st.view === "venues") host.innerHTML = liveVenuesHtml(L, shown, st);
     else host.innerHTML = liveSongsHtml(sets, st);
-    host.querySelectorAll("[data-href]").forEach((el) => el.addEventListener("click", (e) => { if (!e.target.closest("a")) location.hash = el.dataset.href; }));
+    host.querySelectorAll("[data-href]").forEach((el) => {
+      el.addEventListener("click", (e) => { if (!e.target.closest("a")) location.hash = el.dataset.href; });
+      if (el.getAttribute("role") === "link") {
+        el.addEventListener("keydown", (e) => {
+          if ((e.key === "Enter" || e.key === " ") && !e.target.closest("a")) { e.preventDefault(); location.hash = el.dataset.href; }
+        });
+      }
+    });
     host.querySelector("[data-act='more']")?.addEventListener("click", () => { st.songsShown = (st.songsShown || 60) + 120; update(); });
   };
   st.refresh = update;
@@ -213,6 +216,7 @@ function renderLiveStats(host, L, shown, sets) {
 
 // nights a year, every year from your first; festival days in full colour. A bar filters to its year.
 function renderLiveYears(host, L, st, update) {
+  if (!L.events.length) { host.innerHTML = ""; return; }
   const counts = {};
   liveFiltered(L, st, "year").forEach((e) => { const c = (counts[e.year] ||= { gig: 0, festival: 0 }); c[e.kind] += 1; });
   const first = +L.events[0].year, last = new Date().getFullYear();
@@ -330,7 +334,8 @@ function liveSongsHtml(sets, st) {
   if (!sets.length) return "";
   const ids = sets.map((s) => s.id);
   const rows = query(`
-    SELECT so.id, so.title, ar.id AS artist_id, ar.name AS artist, count(DISTINCT ss.setlist_id) AS heard, max(ss.is_cover) AS cover,
+    SELECT so.id, so.title, ar.id AS artist_id, ar.name AS artist, count(DISTINCT ss.setlist_id) AS heard,
+      (sum(ss.is_cover) = count(*)) AS cover,
       (SELECT count(*) FROM scrobbles s WHERE s.song_id = so.id) AS plays, min(sl.event_date) AS first
     FROM setlist_songs ss JOIN songs so ON so.id = ss.song_id JOIN artists ar ON ar.id = so.artist_id JOIN setlists sl ON sl.id = ss.setlist_id
     WHERE ss.setlist_id IN (${ids.map(() => "?").join(",")}) GROUP BY so.id`, ids);
@@ -392,25 +397,37 @@ function renderLiveInsights(host, L, shown, sets) {
   sets.forEach((s) => { (seenBy[s.artist_id] ||= { name: s.artist, n: 0, dates: [] }).n += 1; seenBy[s.artist_id].dates.push(s.date); });
   const mostSeen = Object.entries(seenBy).sort((a, b) => b[1].n - a[1].n).map(([id, a]) => [a.name, a.n, `#/artist/${id}`]);
   // the bucket list: most played, never seen
-  const seenIds = new Set(L.sets.map((s) => s.artist_id));
   const bucket = query(`SELECT ar.id, ar.name, count(*) AS c FROM scrobbles s JOIN artists ar ON ar.id = s.artist_id
-    WHERE lower(ar.name) NOT IN ('various', 'various artists') GROUP BY ar.id ORDER BY c DESC LIMIT 60`).filter((a) => !seenIds.has(a.id)).slice(0, 10);
+    WHERE lower(ar.name) NOT IN ('various', 'various artists')
+      AND ar.id NOT IN (SELECT DISTINCT artist_id FROM setlists WHERE artist_id IS NOT NULL)
+    GROUP BY ar.id ORDER BY c DESC LIMIT 10`);
   // discovered live: barely played (under 20 plays -- a stray playlist or radio play doesn't count)
   // before you first saw them, and how much since; a mainstay is still in your rotation a year on
   const scrobbleStart = query(`SELECT min(played_at) AS d FROM scrobbles`)[0].d?.slice(0, 10);
-  const firstSeen = Object.entries(seenBy).map(([id, a]) => ({ id: +id, name: a.name, seen: [...a.dates].sort()[0] }))
-    .filter((a) => scrobbleStart && lvDaysBetween(scrobbleStart, a.seen) >= 90 && L.plays[a.id]);  // plays only go back so far: 90 days of history first
-  const discovered = firstSeen.length ? query(`
-    SELECT x.id, (SELECT count(*) FROM scrobbles s WHERE s.artist_id = x.id AND s.played_at < x.seen) AS before,
-      (SELECT count(*) FROM scrobbles s WHERE s.artist_id = x.id AND s.played_at >= x.seen) AS after,
-      (SELECT count(*) FROM scrobbles s WHERE s.artist_id = x.id AND s.played_at >= date('now', '-365 days')) AS lastYear
-    FROM (${firstSeen.map(() => "SELECT ? AS id, ? AS seen").join(" UNION ALL ")}) x`, firstSeen.flatMap((a) => [a.id, a.seen]))
-    .map((r) => ({ ...r, ...firstSeen.find((a) => a.id === r.id) }))
-    .filter((r) => r.before < 20 && r.after > r.before)
-    .map((r) => ({ ...r, mainstay: r.after >= 100 && r.lastYear >= 25 && lvDaysBetween(r.seen, new Date().toISOString().slice(0, 10)) > 365 }))
-    .sort((a, b) => b.after - a.after) : [];
-  // the live effect: plays in the 90 days after seeing them vs the 90 before
-  const after = sets.filter((s) => scrobbleStart && lvDaysBetween(scrobbleStart, s.date) >= 90 && lvDaysBetween(s.date, new Date().toISOString().slice(0, 10)) > 30);
+  const setIds = sets.map((s) => s.id);
+  const firstSeen = setIds.length && scrobbleStart ? query(`
+    SELECT sl.artist_id AS id, ar.name, min(sl.event_date) AS seen
+    FROM setlists sl JOIN artists ar ON ar.id = sl.artist_id
+    WHERE sl.id IN (${setIds.map(() => "?").join(",")}) AND sl.artist_id IS NOT NULL
+    GROUP BY sl.artist_id`, setIds)
+    .filter((a) => lvDaysBetween(scrobbleStart, a.seen) >= 90 && L.plays[a.id]) : [];
+  const discovered = firstSeen.length ? (() => {
+    const byArtist = Object.fromEntries(firstSeen.map((a) => [a.id, a]));
+    return query(`
+      SELECT sl.artist_id AS id, min(sl.event_date) AS seen,
+        (SELECT count(*) FROM scrobbles s WHERE s.artist_id = sl.artist_id AND s.played_at < min(sl.event_date)) AS before,
+        (SELECT count(*) FROM scrobbles s WHERE s.artist_id = sl.artist_id AND s.played_at >= min(sl.event_date)) AS after,
+        (SELECT count(*) FROM scrobbles s WHERE s.artist_id = sl.artist_id AND s.played_at >= date('now', '-365 days')) AS lastYear
+      FROM setlists sl
+      WHERE sl.id IN (${setIds.map(() => "?").join(",")}) AND sl.artist_id IN (${firstSeen.map(() => "?").join(",")})
+      GROUP BY sl.artist_id`, [...setIds, ...firstSeen.map((a) => a.id)])
+      .map((r) => ({ ...r, ...byArtist[r.id] }))
+      .filter((r) => r.before < 20 && r.after > r.before)
+      .map((r) => ({ ...r, mainstay: r.after >= 100 && r.lastYear >= 25 && lvDaysBetween(r.seen, new Date().toISOString().slice(0, 10)) > 365 }))
+      .sort((a, b) => b.after - a.after);
+  })() : [];
+  // the live effect: plays in the 90 days after seeing them vs the 90 before (full 90-day window on both sides)
+  const after = sets.filter((s) => scrobbleStart && lvDaysBetween(scrobbleStart, s.date) >= 90 && lvDaysBetween(s.date, new Date().toISOString().slice(0, 10)) >= 90);
   const effect = after.length ? query(`
     SELECT sl.id, (SELECT count(*) FROM scrobbles s WHERE s.artist_id = sl.artist_id AND s.played_at >= date(sl.event_date, '-90 days') AND s.played_at < sl.event_date) AS before,
       (SELECT count(*) FROM scrobbles s WHERE s.artist_id = sl.artist_id AND s.played_at >= sl.event_date AND s.played_at < date(sl.event_date, '+90 days')) AS after
@@ -467,10 +484,10 @@ function renderEvent(date) {
   app.classList.add("wide");
   const ids = e.sets.map((s) => s.id);
   const songs = query(`
-    SELECT ss.setlist_id, ss.position, ss.set_name, ss.is_cover, ss.cover_of_artist_text, so.id, so.title,
-      (SELECT count(*) FROM scrobbles s WHERE s.song_id = so.id) AS plays,
-      (SELECT min(sl2.event_date) FROM setlist_songs x JOIN setlists sl2 ON sl2.id = x.setlist_id WHERE x.song_id = so.id) AS first_heard
-    FROM setlist_songs ss JOIN songs so ON so.id = ss.song_id WHERE ss.setlist_id IN (${ids.map(() => "?").join(",")}) ORDER BY ss.position`, ids);
+    SELECT ss.setlist_id, ss.position, ss.set_name, ss.is_cover, ss.cover_of_artist_text, so.id, coalesce(so.title, ss.raw_song_text) AS title,
+      CASE WHEN so.id IS NOT NULL THEN (SELECT count(*) FROM scrobbles s WHERE s.song_id = so.id) ELSE 0 END AS plays,
+      CASE WHEN so.id IS NOT NULL THEN (SELECT min(sl2.event_date) FROM setlist_songs x JOIN setlists sl2 ON sl2.id = x.setlist_id WHERE x.song_id = so.id) ELSE NULL END AS first_heard
+    FROM setlist_songs ss LEFT JOIN songs so ON so.id = ss.song_id WHERE ss.setlist_id IN (${ids.map(() => "?").join(",")}) ORDER BY ss.position`, ids);
   const bySet = {};
   songs.forEach((r) => (bySet[r.setlist_id] ||= []).push(r));
   // how many times you'd seen each act, counting this one
@@ -532,7 +549,7 @@ function renderEvent(date) {
               const rows = list.map((r, k) => {
                 const label = r.set_name && r.set_name !== lastSet ? `<li class="lv-setname">${esc(r.set_name)}</li>` : "";
                 lastSet = r.set_name || lastSet;
-                return `${label}<li data-song="${r.id}">
+                return `${label}<li${r.id ? ` data-song="${r.id}"` : ""}>
                   <span class="ap-pos">${k + 1}</span>
                   <span class="ap-tt">${esc(r.title)}${r.is_cover ? ` <i class="lv-cover-tag">${esc(r.cover_of_artist_text ? `${r.cover_of_artist_text} cover` : "cover")}</i>` : ""}${r.first_heard === e.date ? ` <i class="lv-first" title="The first time you heard it live">first</i>` : ""}</span>
                   <span class="ap-plays" title="Your plays">${r.plays ? apFmt(r.plays) : "—"}</span><span></span>
@@ -588,13 +605,29 @@ function renderSetlist(id) {
   const e = L.byDate[s.date];
   app.classList.add("wide");
   const songs = query(`
-    SELECT ss.position, ss.set_name, ss.is_cover, ss.cover_of_artist_text, so.id, so.title, so.artist_id AS song_artist,
+    SELECT ss.position, ss.set_name, ss.is_cover, ss.cover_of_artist_text, so.id, coalesce(so.title, ss.raw_song_text) AS title, so.artist_id AS song_artist,
       al.id AS album_id, al.title AS album, al.year AS album_year, al.cover_status, al.cover_updated_at,
-      (SELECT count(*) FROM scrobbles x WHERE x.song_id = so.id) AS plays,
-      (SELECT count(*) FROM setlist_songs x JOIN setlists y ON y.id = x.setlist_id WHERE x.song_id = so.id AND y.event_date <= ?) AS nth,
-      (SELECT count(*) FROM setlist_songs x WHERE x.song_id = so.id) AS heard
-    FROM setlist_songs ss JOIN songs so ON so.id = ss.song_id LEFT JOIN albums al ON al.id = so.album_id
-    WHERE ss.setlist_id = ? ORDER BY ss.position`, [s.date, id]);
+      CASE WHEN so.id IS NOT NULL THEN (SELECT count(*) FROM scrobbles x WHERE x.song_id = so.id) ELSE 0 END AS plays
+    FROM setlist_songs ss LEFT JOIN songs so ON so.id = ss.song_id LEFT JOIN albums al ON al.id = so.album_id
+    WHERE ss.setlist_id = ? ORDER BY ss.position`, [id]);
+  const liveSongIds = [...new Set(songs.map((r) => r.id).filter((x) => x != null))];
+  const seenWhen = new Map();
+  if (liveSongIds.length) {
+    const marks = liveSongIds.map(() => "?").join(",");
+    for (const h of query(`SELECT ss.song_id, y.id AS setlist_id, y.event_date, ss.position
+                           FROM setlist_songs ss JOIN setlists y ON y.id = ss.setlist_id
+                           WHERE ss.song_id IN (${marks})`, liveSongIds)) {
+      let arr = seenWhen.get(h.song_id);
+      if (!arr) seenWhen.set(h.song_id, (arr = []));
+      arr.push(h);
+    }
+  }
+  for (const r of songs) {
+    if (r.id == null) { r.heard = 1; r.nth = 1; continue; }
+    const arr = seenWhen.get(r.id) || [];
+    r.heard = arr.length;
+    r.nth = arr.filter((h) => h.event_date < s.date || (h.event_date === s.date && (h.setlist_id < id || (h.setlist_id === id && h.position <= r.position)))).length;
+  }
   const theirs = L.sets.filter((x) => x.artist_id === s.artist_id);
   const k = theirs.findIndex((x) => x.id === id), prev = theirs[k - 1] || null, next = theirs[k + 1] || null;
   const firsts = songs.filter((r) => r.nth === 1).length;
@@ -615,10 +648,11 @@ function renderSetlist(id) {
   // versus the last time you saw them
   let diff = null;
   if (prev) {
-    const before = new Set(query(`SELECT song_id FROM setlist_songs WHERE setlist_id = ?`, [prev.id]).map((r) => r.song_id));
-    const now = new Set(songs.map((r) => r.id));
-    const titles = Object.fromEntries(query(`SELECT so.id, so.title FROM setlist_songs ss JOIN songs so ON so.id = ss.song_id WHERE ss.setlist_id = ?`, [prev.id]).map((r) => [r.id, r.title]));
-    diff = { added: songs.filter((r) => !before.has(r.id)), kept: songs.filter((r) => before.has(r.id)), dropped: [...before].filter((x) => !now.has(x)).map((x) => ({ id: x, title: titles[x] })) };
+    const prevRows = query(`SELECT ss.song_id, coalesce(so.title, ss.raw_song_text) AS title FROM setlist_songs ss LEFT JOIN songs so ON so.id = ss.song_id WHERE ss.setlist_id = ? AND ss.song_id IS NOT NULL`, [prev.id]);
+    const before = new Set(prevRows.map((r) => r.song_id));
+    const now = new Set(songs.map((r) => r.id).filter((x) => x != null));
+    const titles = Object.fromEntries(prevRows.map((r) => [r.song_id, r.title]));
+    diff = { added: songs.filter((r) => r.id != null && !before.has(r.id)), kept: songs.filter((r) => r.id != null && before.has(r.id)), dropped: [...before].filter((x) => !now.has(x)).map((x) => ({ id: x, title: titles[x] })) };
   }
 
   // their plays a week, 13 weeks either side of the night
@@ -665,7 +699,7 @@ function renderSetlist(id) {
             ${songs.length ? `<ol class="ap-tracks lv-setlist lv-setlist-full">${songs.map((r, i) => {
               const label = r.set_name && r.set_name !== lastSet ? `<li class="lv-setname">${esc(r.set_name)}</li>` : "";
               lastSet = r.set_name || lastSet;
-              return `${label}<li data-song="${r.id}">
+              return `${label}<li${r.id ? ` data-song="${r.id}"` : ""}>
                 <span class="ap-pos">${i + 1}</span>
                 <span class="ar-st"><b>${esc(r.title)}${r.is_cover ? ` <i class="lv-cover-tag">${esc(r.cover_of_artist_text ? `${r.cover_of_artist_text} cover` : "cover")}</i>` : ""}${r.nth === 1 ? ` <i class="lv-first">first</i>` : ""}</b>
                   <span>${esc([r.album && !r.is_cover ? r.album : null, r.heard > 1 ? `heard live ${r.heard}× · ${ordinal(r.nth)} time` : "the only time you've heard it live"].filter(Boolean).join(" · "))}</span></span>

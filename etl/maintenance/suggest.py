@@ -932,9 +932,20 @@ def _artist_about(limit: int, log, progress, cancelled) -> None:
     about.sweep(limit, log, progress, cancelled)
 
 
+def _covers_inbox(limit: int, log, progress, cancelled) -> None:
+    """Fetch top uncovered albums with MBIDs into Inbox > Covers (cover_step.queue_top_uncovered)."""
+    import cover_step
+    conn = db_connect()
+    try:
+        cover_step.queue_top_uncovered(conn, limit=limit, log=log, progress=progress, cancelled=cancelled)
+    finally:
+        conn.close()
+
+
 SWEEPS = {
     "genre-fill": _genre_fill,
     "artist-about": _artist_about,
+    "covers-inbox": _covers_inbox,
     "album-tracklists": _album_tracklists,
     "song-lengths": _song_lengths,
     "genres": _genres,

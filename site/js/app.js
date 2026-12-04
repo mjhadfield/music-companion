@@ -86,7 +86,6 @@ function initTheme(framed = false) {
       document.documentElement.dataset.mode = next;
     }
     syncThemeButton();
-    if (db) render(); // re-render so any chart currently on screen redraws in the new mode's colors
   });
 }
 
@@ -205,9 +204,11 @@ function sortToggle(options, state) {
 // Browse: Scrobbles (#/scrobbles) -- the big one, paginated
 // ---------------------------------------------------------------------
 const scrobblesState = { q: "", sort: "played_at", dir: "desc", page: 1, granularity: "all", periodFilter: null, range: null };
+const scrobblesCache = { db: null, countKey: null, total: 0, chartKey: null, chartRows: [] };
 
 function renderScrobblesBrowse() {
   const st = scrobblesState;
+  if (scrobblesCache.db !== db) Object.assign(scrobblesCache, { db, countKey: null, total: 0, chartKey: null, chartRows: [] });
   // from Home's "average per day": #/scrobbles?range=month -- every play behind it, the chart by day
   // or an exact period (Home's calendar weeks, ‹ › steps): #/scrobbles?win=week&from=…&to=…&tag=…
   const hpq = new URLSearchParams(location.hash.split("?")[1] || "");
@@ -233,8 +234,10 @@ function renderScrobblesBrowse() {
     searchWhere = "(ar.name LIKE ? COLLATE NOCASE OR so.title LIKE ? COLLATE NOCASE)";
     searchParams.push(`%${st.q}%`, `%${st.q}%`);
   }
+  const filterJoinSql = st.q ? "JOIN artists ar ON ar.id = s.artist_id JOIN songs so ON so.id = s.song_id" : "";
+  const validLinksCond = st.q ? [] : ["s.artist_id IS NOT NULL", "s.song_id IS NOT NULL"];
 
-  const listWhereParts = searchWhere ? [searchWhere] : [];
+  const listWhereParts = searchWhere ? [searchWhere] : [...validLinksCond];
   const listParams = [...searchParams];
   if (st.range?.since) {
     listWhereParts.push("s.played_at >= ?");
@@ -245,18 +248,36 @@ function renderScrobblesBrowse() {
     listParams.push(st.range.until);
   }
   if (st.periodFilter) {
-    // a bucket picked on the home chart is in local time (tz: its UTC offset modifier); this page's own are UTC
-    listWhereParts.push(`strftime('${g.fmt}', s.played_at${st.periodFilter.tz ? `, '${st.periodFilter.tz}'` : ""}) = ?`);
-    listParams.push(st.periodFilter.key);
+    if (st.periodFilter.since && st.periodFilter.until) {
+      listWhereParts.push("s.played_at >= ? AND s.played_at < ?");
+      listParams.push(st.periodFilter.since, st.periodFilter.until);
+    } else {
+      // a bucket picked on this page's chart is UTC
+      listWhereParts.push(`strftime('${g.fmt}', s.played_at${st.periodFilter.tz ? `, '${st.periodFilter.tz}'` : ""}) = ?`);
+      listParams.push(st.periodFilter.key);
+    }
   }
-  const where = listWhereParts.length ? `WHERE ${listWhereParts.join(" AND ")}` : "";
+  const listWhere = listWhereParts.length ? `WHERE ${listWhereParts.join(" AND ")}` : "";
+  const rowsWhereParts = searchWhere ? [searchWhere] : [];
+  if (st.range?.since) rowsWhereParts.push("s.played_at >= ?");
+  if (st.range?.until) rowsWhereParts.push("s.played_at < ?");
+  if (st.periodFilter) {
+    rowsWhereParts.push(st.periodFilter.since && st.periodFilter.until
+      ? "s.played_at >= ? AND s.played_at < ?"
+      : `strftime('${g.fmt}', s.played_at${st.periodFilter.tz ? `, '${st.periodFilter.tz}'` : ""}) = ?`);
+  }
+  const rowsWhere = rowsWhereParts.length ? `WHERE ${rowsWhereParts.join(" AND ")}` : "";
 
-  const total = query(`
-    SELECT count(*) AS c FROM scrobbles s
-    JOIN artists ar ON ar.id = s.artist_id
-    JOIN songs so ON so.id = s.song_id
-    ${where}
-  `, listParams)[0].c;
+  const countKey = JSON.stringify([st.q, st.range, st.periodFilter, st.granularity]);
+  if (scrobblesCache.countKey !== countKey) {
+    scrobblesCache.total = query(`
+      SELECT count(*) AS c FROM scrobbles s
+      ${filterJoinSql}
+      ${listWhere}
+    `, listParams)[0].c;
+    scrobblesCache.countKey = countKey;
+  }
+  const total = scrobblesCache.total;
   const pageSize = 50;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   st.page = Math.min(Math.max(1, st.page), totalPages);
@@ -269,24 +290,32 @@ function renderScrobblesBrowse() {
     FROM scrobbles s
     JOIN artists ar ON ar.id = s.artist_id
     JOIN songs so ON so.id = s.song_id
-    ${where}
+    ${rowsWhere}
     ORDER BY ${sortCol} ${dir}
     LIMIT ${pageSize} OFFSET ${(st.page - 1) * pageSize}
   `, listParams);
 
-  const chartWhereParts = [];
-  if (searchWhere) chartWhereParts.push(searchWhere);
-  if (g.rangeModifier) chartWhereParts.push(`s.played_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '${g.rangeModifier}')`);
-  const chartWhere = chartWhereParts.length ? `WHERE ${chartWhereParts.join(" AND ")}` : "";
-
-  const chartRows = query(`
-    SELECT strftime('${g.fmt}', s.played_at) AS bucket, count(*) AS c
-    FROM scrobbles s
-    JOIN artists ar ON ar.id = s.artist_id
-    JOIN songs so ON so.id = s.song_id
-    ${chartWhere}
-    GROUP BY bucket ORDER BY bucket
-  `, searchParams);
+  const chartKey = JSON.stringify([st.q, st.range, st.granularity]);
+  if (scrobblesCache.chartKey !== chartKey) {
+    const chartWhereParts = searchWhere ? [searchWhere] : [...validLinksCond];
+    const chartParams = [...searchParams];
+    if (st.range) {
+      if (st.range.since) { chartWhereParts.push("s.played_at >= ?"); chartParams.push(st.range.since); }
+      if (st.range.until) { chartWhereParts.push("s.played_at < ?"); chartParams.push(st.range.until); }
+    } else if (g.rangeModifier) {
+      chartWhereParts.push(`s.played_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '${g.rangeModifier}')`);
+    }
+    const chartWhere = chartWhereParts.length ? `WHERE ${chartWhereParts.join(" AND ")}` : "";
+    scrobblesCache.chartRows = query(`
+      SELECT strftime('${g.fmt}', s.played_at) AS bucket, count(*) AS c
+      FROM scrobbles s
+      ${filterJoinSql}
+      ${chartWhere}
+      GROUP BY bucket ORDER BY bucket
+    `, chartParams);
+    scrobblesCache.chartKey = chartKey;
+  }
+  const chartRows = scrobblesCache.chartRows;
 
   app.innerHTML = `
     <div class="page-header"><h1>Scrobbles</h1><div class="subtle">${total.toLocaleString()} plays${st.range && !st.periodFilter && !st.q ? (() => {
@@ -485,31 +514,37 @@ function setupTabbar() {
 function setupSearch() {
   const input = document.getElementById("search-input");
   const results = document.getElementById("search-results");
+  let timer = null;
 
   input.addEventListener("input", () => {
+    clearTimeout(timer);
     const term = input.value.trim();
     if (!term) {
       results.hidden = true;
       return;
     }
-    const rows = query(`
-      SELECT ar.id, ar.name,
-        (SELECT count(*) FROM scrobbles WHERE artist_id = ar.id) AS scrobbles,
-        (SELECT count(*) FROM setlists WHERE artist_id = ar.id) AS shows
-      FROM artists ar
-      WHERE ar.name LIKE ? COLLATE NOCASE
-      ORDER BY scrobbles DESC LIMIT 15
-    `, [`%${term}%`]);
+    timer = setTimeout(() => {
+      const q = input.value.trim();
+      if (!q) { results.hidden = true; return; }
+      const rows = query(`
+        SELECT ar.id, ar.name,
+          (SELECT count(*) FROM scrobbles WHERE artist_id = ar.id) AS scrobbles,
+          (SELECT count(*) FROM setlists WHERE artist_id = ar.id) AS shows
+        FROM artists ar
+        WHERE ar.name LIKE ? COLLATE NOCASE
+        ORDER BY scrobbles DESC LIMIT 15
+      `, [`%${q}%`]);
 
-    results.innerHTML = rows.length
-      ? rows.map((r) => `
-          <div class="search-result-row" data-id="${r.id}">
-            <span>${esc(r.name)}</span>
-            <span class="meta">${r.scrobbles.toLocaleString()} plays · ${r.shows} shows</span>
-          </div>
-        `).join("")
-      : '<div class="search-result-row"><span class="meta">No matches</span></div>';
-    results.hidden = false;
+      results.innerHTML = rows.length
+        ? rows.map((r) => `
+            <div class="search-result-row" data-id="${r.id}">
+              <span>${esc(r.name)}</span>
+              <span class="meta">${r.scrobbles.toLocaleString()} plays · ${r.shows} shows</span>
+            </div>
+          `).join("")
+        : '<div class="search-result-row"><span class="meta">No matches</span></div>';
+      results.hidden = false;
+    }, 150);
   });
 
   results.addEventListener("click", (e) => {
@@ -605,7 +640,6 @@ function initEmbeddedTheme() {
   document.getElementById("theme-toggle")?.remove();
   document.addEventListener("kit:change", () => {
     syncThemeButton();
-    if (db) render();
   });
 }
 

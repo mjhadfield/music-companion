@@ -34,6 +34,7 @@ Differences from Last.fm handled here:
 """
 import argparse
 import json
+import sqlite3
 import sys
 import time
 import urllib.parse
@@ -47,17 +48,17 @@ if str(HERE / "maintenance") not in sys.path:
     sys.path.insert(0, str(HERE / "maintenance"))
 
 import releases  # noqa: E402
-from common import (RELEASE_PARENT_KEY, _find_override, connect, finish_import_run, get_or_create_album,  # noqa: E402
+from common import (RELEASE_PARENT_KEY, _find_override, connect, credit_mismatch, finish_import_run, get_or_create_album,  # noqa: E402
                     get_or_create_artist, get_or_create_song, load_env, record_event, require_env, start_import_run)
-from titles import base_key, split_title  # noqa: E402
+from titles import base_key, variant_tags  # noqa: E402
 
 API_BASE = "https://api.listenbrainz.org/1"
 PAGE_SIZE = 100                 # ListenBrainz allows up to 1000; 100 covers ~1-2 days in one light request
 REQUEST_DELAY_SECONDS = 1.05    # ListenBrainz asks for <= 1 request per second
 RESOLVE_LIMIT = 150             # default cap on new MusicBrainz release lookups per run (1/s)
+OVERLAP_SECONDS = 48 * 3600     # re-check last 48h on incremental pulls so late/offline listens aren't skipped
 EARLIEST_PLAUSIBLE = datetime(2002, 1, 1, tzinfo=timezone.utc)
 UA = "MusicCompanion/1.0 (https://github.com/mjhadfield/music-companion)"
-VARIANTS = {"live", "demo", "remix", "edit", "acoustic", "instrumental", "version"}
 
 
 def _raise_http_error(resp: requests.Response) -> None:
@@ -138,7 +139,8 @@ def most_recent_played_at(conn) -> tuple[int | None, str | None]:
     ).fetchone()
     if not row:
         return None, None
-    dt = datetime.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
+    dt = datetime.fromisoformat(row[0])
+    dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
     return int(dt.timestamp()), row[1]
 
 
@@ -210,12 +212,13 @@ def is_duplicate(conn, raw_artist: str, raw_track: str, played: datetime, durati
 
     # Seam check against Last.fm rows (Last.fm recorded start time; ListenBrainz logs end time,
     # so Last.fm played_at falls in [listened_at - duration - 30s, listened_at + 15s]).
-    dur_s = (duration_ms / 1000.0) if duration_ms else 600.0
+    dur_s = (duration_ms / 1000.0) if duration_ms else 300.0
     lo = (played - timedelta(seconds=dur_s + 30)).isoformat()
     hi = (played + timedelta(seconds=15)).isoformat()
     if conn.execute(
-        "SELECT 1 FROM scrobbles WHERE source = 'lastfm' AND lower(raw_track_text) = lower(?) AND played_at BETWEEN ? AND ? LIMIT 1",
-        (raw_track, lo, hi),
+        "SELECT 1 FROM scrobbles WHERE source = 'lastfm' AND lower(raw_artist_text) = lower(?) "
+        "AND lower(raw_track_text) = lower(?) AND played_at BETWEEN ? AND ? LIMIT 1",
+        (raw_artist, raw_track, lo, hi),
     ).fetchone():
         return True
     return False
@@ -250,14 +253,13 @@ def _trusted_recording_mbid(fields: dict) -> tuple[str | None, bool]:
     if fields["explicit_recording_mbid"]:
         return fields["explicit_recording_mbid"], False
     rec = fields["mapped_recording_mbid"]
-    if not rec:
-        return None, True
     rec_name = fields["mapped_recording_name"]
-    if rec_name:
-        if base_key(rec_name) != base_key(fields["raw_track"]):
-            return None, True
-        if (split_title(rec_name)[1] & VARIANTS) != (split_title(fields["raw_track"])[1] & VARIANTS):
-            return None, True
+    if not rec or not rec_name:
+        return None, True
+    if base_key(rec_name) != base_key(fields["raw_track"]):
+        return None, True
+    if variant_tags(rec_name) != variant_tags(fields["raw_track"]):
+        return None, True
     return rec, True
 
 
@@ -275,6 +277,12 @@ def _releases_to_resolve(conn, parsed_page: list[dict]) -> list[str]:
             continue
         # Quick read-only check whether the artist already has this exact album title / override.
         aid = _find_override(conn, "listenbrainz", f["raw_artist"].lower(), "artist")
+        if aid is None and f["artist_mbid"]:
+            try:
+                row = conn.execute("SELECT artist_id FROM artist_mb_aliases WHERE mbid = ?", (f["artist_mbid"],)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
+            aid = row[0] if row else None
         if aid is None and f["artist_mbid"]:
             row = conn.execute("SELECT id FROM artists WHERE mbid = ?", (f["artist_mbid"],)).fetchone()
             aid = row[0] if row else None
@@ -388,7 +396,7 @@ def ingest_listens(conn, listens: list[dict], *, run_id: int | None, budget: dic
             (song_id, artist_id, album_id, played_at, raw_artist, raw_track, raw_album or None),
         )
         scrobble_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        if release_mbid and run_id is not None:
+        if release_mbid and run_id is not None and not credit_mismatch(conn, artist_id, release_mbid):
             conn.execute("INSERT INTO scrobble_releases (scrobble_id, release_mbid) VALUES (?, ?)", (scrobble_id, release_mbid))
         counts["imported"] += 1
 
@@ -413,10 +421,13 @@ def pull(full: bool = False, max_pages: int | None = None, resolve_limit: int = 
         stop_ts = None
         print("Full ListenBrainz history pull (paced at <= 1 req/s).")
     else:
-        stop_ts, last_src = most_recent_played_at(conn)
-        if stop_ts is not None:
-            print(f"Incremental pull: fetching listens after {datetime.fromtimestamp(stop_ts, tz=timezone.utc).isoformat()} (last source: {last_src})")
+        latest_ts, last_src = most_recent_played_at(conn)
+        if latest_ts is not None:
+            stop_ts = max(0, latest_ts - OVERLAP_SECONDS)
+            print(f"Incremental pull: fetching listens after {datetime.fromtimestamp(stop_ts, tz=timezone.utc).isoformat()} "
+                  f"(48h overlap before {datetime.fromtimestamp(latest_ts, tz=timezone.utc).isoformat()}, last source: {last_src})")
         else:
+            stop_ts = None
             print("Full ListenBrainz history pull (database has no scrobbles yet).")
 
     artist_cache: dict = {}
@@ -434,70 +445,80 @@ def pull(full: bool = False, max_pages: int | None = None, resolve_limit: int = 
     skipped_invalid = 0
     lengths_filled = 0
     releases_looked_up = 0
+    run_error: str | None = None
 
-    while True:
-        data = fetch_page(session, token, username, max_ts=cursor_max_ts, count=PAGE_SIZE)
-        payload = data.get("payload") or {}
-        listens = payload.get("listens") or []
-        if not listens:
-            break
+    try:
+        while True:
+            data = fetch_page(session, token, username, max_ts=cursor_max_ts, count=PAGE_SIZE)
+            payload = data.get("payload") or {}
+            listens = payload.get("listens") or []
+            if not listens:
+                break
 
-        # Filter out listens older than our incremental stop timestamp (keeping anything strictly
-        # after stop_ts; seam deduplication handles the Last.fm start-time vs LB end-time overlap).
-        reached_stop = False
-        if stop_ts is not None:
-            filtered = []
-            for item in listens:
-                ts = item.get("listened_at")
-                if ts is not None and int(ts) <= stop_ts:
-                    reached_stop = True
-                else:
-                    filtered.append(item)
-            to_process = filtered
-        else:
-            to_process = listens
+            # Filter out listens older than our incremental stop timestamp (keeping anything strictly
+            # after stop_ts; overlap + seam deduplication handles late syncs and the Last.fm cutover).
+            reached_stop = False
+            if stop_ts is not None:
+                filtered = []
+                for item in listens:
+                    ts = item.get("listened_at")
+                    if ts is not None and int(ts) <= stop_ts:
+                        reached_stop = True
+                    else:
+                        filtered.append(item)
+                to_process = filtered
+            else:
+                to_process = listens
 
-        if to_process:
-            res = ingest_listens(
-                conn, to_process, run_id=run_id, budget=budget,
-                artist_cache=artist_cache, album_cache=album_cache, song_cache=song_cache,
-                has_staging=has_staging, has_length=has_length,
-            )
-            imported += res["imported"]
-            skipped_duplicate += res["duplicates"]
-            skipped_invalid += res["invalid"]
-            lengths_filled += res["lengths"]
-            releases_looked_up += res["releasesLookedUp"]
+            if to_process:
+                res = ingest_listens(
+                    conn, to_process, run_id=run_id, budget=budget,
+                    artist_cache=artist_cache, album_cache=album_cache, song_cache=song_cache,
+                    has_staging=has_staging, has_length=has_length,
+                )
+                imported += res["imported"]
+                skipped_duplicate += res["duplicates"]
+                skipped_invalid += res["invalid"]
+                lengths_filled += res["lengths"]
+                releases_looked_up += res["releasesLookedUp"]
 
-        print(f"  page {page}: {imported} imported so far ({skipped_duplicate} duplicates)")
+            print(f"  page {page}: {imported} imported so far ({skipped_duplicate} duplicates)")
 
-        if reached_stop or len(listens) < PAGE_SIZE:
-            break
-        if max_pages and page >= max_pages:
-            print(f"Stopping early at --max-pages={max_pages}")
-            break
+            if reached_stop or len(listens) < PAGE_SIZE:
+                break
+            if max_pages and page >= max_pages:
+                print(f"Stopping early at --max-pages={max_pages}")
+                break
 
-        timestamps = [int(item["listened_at"]) for item in listens if item.get("listened_at") is not None]
-        if not timestamps:
-            break
-        next_max_ts = min(timestamps)
-        if cursor_max_ts is not None and next_max_ts >= cursor_max_ts:
-            break
-        cursor_max_ts = next_max_ts
-        page += 1
-        time.sleep(REQUEST_DELAY_SECONDS)
-
-    summary = {
-        "imported": imported,
-        "duplicates": skipped_duplicate,
-        "invalid": skipped_invalid,
-        "lengthsFilled": lengths_filled,
-        "releasesLookedUp": releases_looked_up,
-    }
-    if run_id is not None:
-        summary["events"] = dict(conn.execute("SELECT kind, count(*) FROM import_events WHERE run_id = ? GROUP BY kind", (run_id,)).fetchall())
-    finish_import_run(conn, summary)
-    conn.close()
+            timestamps = [int(item["listened_at"]) for item in listens if item.get("listened_at") is not None]
+            if not timestamps:
+                break
+            oldest_ts = min(timestamps)
+            # ListenBrainz max_ts is exclusive; step to oldest_ts + 1 when multiple listens share that
+            # second across a page boundary, as long as the cursor still strictly decreases.
+            next_max_ts = oldest_ts + 1 if (cursor_max_ts is None or oldest_ts + 1 < cursor_max_ts) and timestamps.count(oldest_ts) > 1 else oldest_ts
+            if cursor_max_ts is not None and next_max_ts >= cursor_max_ts:
+                break
+            cursor_max_ts = next_max_ts
+            page += 1
+            time.sleep(REQUEST_DELAY_SECONDS)
+    except Exception as exc:
+        run_error = str(exc)
+        raise
+    finally:
+        summary = {
+            "imported": imported,
+            "duplicates": skipped_duplicate,
+            "invalid": skipped_invalid,
+            "lengthsFilled": lengths_filled,
+            "releasesLookedUp": releases_looked_up,
+        }
+        if run_error:
+            summary["error"] = run_error
+        if run_id is not None:
+            summary["events"] = dict(conn.execute("SELECT kind, count(*) FROM import_events WHERE run_id = ? GROUP BY kind", (run_id,)).fetchall())
+        finish_import_run(conn, summary)
+        conn.close()
 
     print(
         f"Done. Imported {imported} scrobbles "

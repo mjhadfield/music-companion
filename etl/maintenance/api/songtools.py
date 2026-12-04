@@ -64,6 +64,103 @@ def splits(req):
     return {"count": len(out), "clean": sum(x["clean"] for x in out), "splits": out}
 
 
+# -- Reviewed duplicate scrobbles --------------------------------------------------------------
+
+@route("GET", "/api/songs/duplicate-scrobbles")
+def duplicate_scrobbles(req):
+    """Same-song scrobbles landing within a short window (e.g. <= 5s dual-scrobble glitches),
+    returned read-only for explicit human confirmation."""
+    min_delta = max(0, min(req.int("minDelta", 0), 60))
+    max_delta = max(min_delta, min(req.int("maxDelta", 5), 60))
+    q = req.str("q").lower()
+    limit = max(1, min(req.int("limit", 150), 500))
+    offset = max(0, req.int("offset", 0))
+    base_cte = """
+        WITH ordered AS (
+            SELECT s.id, s.song_id, s.artist_id, s.album_id, s.played_at, s.source,
+                   s.raw_artist_text, s.raw_track_text, s.raw_album_text,
+                   unixepoch(s.played_at) AS ts,
+                   LAG(s.id) OVER (PARTITION BY s.song_id ORDER BY s.played_at, s.id) AS prev_id,
+                   LAG(s.album_id) OVER (PARTITION BY s.song_id ORDER BY s.played_at, s.id) AS prev_album_id,
+                   LAG(s.played_at) OVER (PARTITION BY s.song_id ORDER BY s.played_at, s.id) AS prev_played_at,
+                   LAG(s.source) OVER (PARTITION BY s.song_id ORDER BY s.played_at, s.id) AS prev_source,
+                   LAG(s.raw_artist_text) OVER (PARTITION BY s.song_id ORDER BY s.played_at, s.id) AS prev_raw_artist,
+                   LAG(s.raw_track_text) OVER (PARTITION BY s.song_id ORDER BY s.played_at, s.id) AS prev_raw_track,
+                   LAG(s.raw_album_text) OVER (PARTITION BY s.song_id ORDER BY s.played_at, s.id) AS prev_raw_album,
+                   LAG(unixepoch(s.played_at)) OVER (PARTITION BY s.song_id ORDER BY s.played_at, s.id) AS prev_ts
+            FROM scrobbles s
+            WHERE s.song_id IS NOT NULL
+        ),
+        pairs AS (
+            SELECT o.*, (o.ts - o.prev_ts) AS delta_s
+            FROM ordered o
+            WHERE o.prev_ts IS NOT NULL AND (o.ts - o.prev_ts) BETWEEN 0 AND 30
+        )
+    """
+    with read_conn() as c:
+        w5, w30 = c.execute(
+            base_cte + "SELECT coalesce(sum(delta_s <= 5), 0), coalesce(sum(delta_s BETWEEN 6 AND 30), 0) FROM pairs"
+        ).fetchone()
+        where = ["p.delta_s BETWEEN ? AND ?"]
+        params: list = [min_delta, max_delta]
+        if q:
+            where.append("(lower(ar.name) LIKE ? OR lower(so.title) LIKE ?)")
+            params.extend([f"%{q}%", f"%{q}%"])
+        where_sql = " AND ".join(where)
+        total = c.execute(
+            base_cte
+            + f"""SELECT count(*) FROM pairs p
+                  JOIN songs so ON so.id = p.song_id
+                  JOIN artists ar ON ar.id = p.artist_id
+                  WHERE {where_sql}""",
+            params,
+        ).fetchone()[0]
+        rows = c.execute(
+            base_cte
+            + f"""SELECT p.song_id, so.title, p.artist_id, ar.name, p.delta_s,
+                         p.prev_id, p.prev_played_at, p.prev_source, p.prev_raw_artist, p.prev_raw_track, p.prev_raw_album, al1.title,
+                         p.id, p.played_at, p.source, p.raw_artist_text, p.raw_track_text, p.raw_album_text, al2.title
+                  FROM pairs p
+                  JOIN songs so ON so.id = p.song_id
+                  JOIN artists ar ON ar.id = p.artist_id
+                  LEFT JOIN albums al1 ON al1.id = p.prev_album_id
+                  LEFT JOIN albums al2 ON al2.id = p.album_id
+                  WHERE {where_sql}
+                  ORDER BY p.played_at DESC, p.id DESC
+                  LIMIT ? OFFSET ?""",
+            (*params, limit, offset),
+        ).fetchall()
+    items = [
+        {
+            "songId": r[0],
+            "songTitle": r[1],
+            "artistId": r[2],
+            "artistName": r[3],
+            "deltaSeconds": r[4],
+            "keep": {
+                "id": r[5],
+                "playedAt": r[6],
+                "source": r[7],
+                "rawArtist": r[8],
+                "rawTrack": r[9],
+                "rawAlbum": r[10],
+                "albumTitle": r[11],
+            },
+            "dup": {
+                "id": r[12],
+                "playedAt": r[13],
+                "source": r[14],
+                "rawArtist": r[15],
+                "rawTrack": r[16],
+                "rawAlbum": r[17],
+                "albumTitle": r[18],
+            },
+        }
+        for r in rows
+    ]
+    return {"within5": w5, "within30": w30, "total": total, "items": items}
+
+
 # -- Tracklist matching ----------------------------------------------------------------------
 
 def album_tracklist(c, album_id: int) -> list[dict]:
@@ -207,10 +304,24 @@ def length_status(req):
         if "length_ms" not in cols:
             return {"available": False}
         row = c.execute("""SELECT count(*), sum(length_ms IS NOT NULL), sum(length_ms IS NULL AND length_source IS NULL),
-                                  sum(length_ms IS NOT NULL AND length_ms <= 30000) FROM songs""").fetchone()
+                                  sum(length_ms IS NOT NULL AND length_ms <= 30000),
+                                  sum(length_ms IS NULL AND length_source = 'none' AND mbid IS NOT NULL) FROM songs""").fetchone()
         plays = c.execute("SELECT count(*), sum(so.length_ms IS NOT NULL) FROM scrobbles s JOIN songs so ON so.id = s.song_id").fetchone()
         return {"available": True, "songs": row[0], "known": row[1] or 0, "toLookUp": row[2] or 0, "short": row[3] or 0,
-                "plays": plays[0], "playsKnown": plays[1] or 0}
+                "noneWithMbid": row[4] or 0, "plays": plays[0], "playsKnown": plays[1] or 0}
+
+
+@route("POST", "/api/songs/recheck-none-lengths", mutating=True)
+def recheck_none_lengths(req):
+    """Clear length_source = 'none' on songs that now have a MusicBrainz id so Fetch lengths tries again."""
+    with write_tx() as c:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(songs)")}
+        if "length_ms" not in cols or "length_source" not in cols:
+            return {"cleared": 0}
+        cur = c.execute(
+            "UPDATE songs SET length_source = NULL WHERE length_ms IS NULL AND length_source = 'none' AND mbid IS NOT NULL"
+        )
+        return {"cleared": cur.rowcount}
 
 
 @route("GET", "/api/songs/tracklist")
@@ -392,12 +503,12 @@ VARIANT_TAGS = ("live", "remix", "demo", "acoustic", "instrumental", "rerecordin
 def _variant_merges(c) -> list[dict]:
     rows = c.execute(
         "SELECT m.id, m.absorbed_name, m.canonical_id, m.canonical_name, m.merged_at, m.undo_json, "
-        "       so.album_id, al.title, ar.name "
+        "       so.id, so.album_id, al.title, ar.name "
         "FROM merge_log m LEFT JOIN songs so ON so.id = m.canonical_id "
         "LEFT JOIN albums al ON al.id = so.album_id LEFT JOIN artists ar ON ar.id = so.artist_id "
         "WHERE m.entity_type = 'song' AND m.undone_at IS NULL AND m.undo_json IS NOT NULL ORDER BY m.id DESC").fetchall()
     out = []
-    for log_id, absorbed, canon_id, canon_name, merged_at, undo_json, canon_album, canon_album_title, artist in rows:
+    for log_id, absorbed, canon_id, canon_name, merged_at, undo_json, canon_song_id, canon_album, canon_album_title, artist in rows:
         tags = set(split_title(absorbed)[1]) & set(VARIANT_TAGS)
         tags -= split_title(canon_name)[1]
         if not tags:
@@ -421,7 +532,7 @@ def _variant_merges(c) -> list[dict]:
             "artist": artist, "tags": sorted(tags), "mergedAt": merged_at,
             "plays": len(j["moved"].get("scrobbles.song_id") or []), "shows": len(j["moved"].get("setlist_songs.song_id") or []),
             "album": album[0] if album else None, "canonicalAlbum": canon_album_title,
-            "gone": canon_album is None,  # the studio song has since been merged away itself
+            "gone": canon_song_id is None,  # the studio song has since been merged away itself
             # only spellings that carry the version's own tag -- a plain "Paranoid" among them would
             # drag studio plays out with it
             "holderId": next(iter(holders)) if len(holders) == 1 else None,

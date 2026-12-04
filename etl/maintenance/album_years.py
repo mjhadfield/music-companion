@@ -16,7 +16,7 @@ import json
 from collections import defaultdict
 
 import merge
-from common import RESOLVE_KEY, connect as db_connect
+from common import RESOLVE_KEY, artist_mbid_sets, connect as db_connect
 
 REASON = "year from MusicBrainz"
 
@@ -25,25 +25,45 @@ def _in(ids) -> str:
     return ",".join("?" * len(ids))
 
 
-def mb_years(c, mbids) -> dict[str, int]:
+def _chunks(items: list[str], size: int = 800):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def mb_years(c, mbids, artist_mbids: set[str] | None = None) -> dict[str, int]:
     """Release group id -> MusicBrainz's first-release year, from the cache only (the group lookups
     and the artist discography browses -- no network). An edition id is followed to its group."""
-    want = set(filter(None, mbids))
+    want = sorted(set(filter(None, mbids)))
     if not want:
         return {}
-    resolved = {k.split(":", 2)[2]: json.loads(p) for k, p in c.execute(
-        f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(want)})", [RESOLVE_KEY.format(m) for m in want])}
+    resolved = {}
+    for chunk in _chunks([RESOLVE_KEY.format(m) for m in want]):
+        for k, p in c.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(chunk)})", chunk):
+            resolved[k.split(":", 2)[2]] = json.loads(p)
     groups = {m: (resolved.get(m) if isinstance(resolved.get(m), str) else m) for m in want}
     targets = set(groups.values())
     dates = {}
-    for _key, payload in c.execute("SELECT key, payload_json FROM mb_cache WHERE key LIKE 'lookup:release-group:%' OR key LIKE 'browse:release-groups:%'"):
+
+    def ingest_payload(payload: str) -> None:
         try:
             data = json.loads(payload)
         except ValueError:
-            continue
+            return
         for rg in data if isinstance(data, list) else [data]:
             if isinstance(rg, dict) and rg.get("mbid") in targets and (rg.get("firstReleaseDate") or "")[:4].isdigit():
                 dates[rg["mbid"]] = int(rg["firstReleaseDate"][:4])
+
+    for chunk in _chunks([f"lookup:release-group:{g}" for g in sorted(targets)]):
+        for _k, payload in c.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(chunk)})", chunk):
+            ingest_payload(payload)
+    if targets - set(dates):
+        if artist_mbids is not None:
+            for chunk in _chunks([f"browse:release-groups:{am}" for am in sorted(artist_mbids)]):
+                for _k, payload in c.execute(f"SELECT key, payload_json FROM mb_cache WHERE key IN ({_in(chunk)})", chunk):
+                    ingest_payload(payload)
+        else:
+            for _k, payload in c.execute("SELECT key, payload_json FROM mb_cache WHERE key GLOB 'browse:release-groups:*'"):
+                ingest_payload(payload)
     return {m: dates[g] for m, g in groups.items() if g in dates}
 
 
@@ -58,13 +78,21 @@ def _yearless(conn, artist_id: int | None = None) -> list[tuple]:
         WHERE al.mbid IS NOT NULL AND al.year IS NULL {where}""", (artist_id,) if artist_id else ()).fetchall()
 
 
+def _scoped_artist_mbids(conn, artist_id: int, rows: list[tuple]) -> set[str]:
+    sets = artist_mbid_sets(conn, [artist_id])
+    mbids = set(sets.get(artist_id, set()))
+    mbids.update(r[5] for r in rows if r[5])
+    return mbids
+
+
 def plan(conn, artist_id: int | None = None) -> list[dict]:
     """Every album with an id and no year that the cache has a year for, most played first."""
     rows = _yearless(conn, artist_id)
-    years = mb_years(conn, [r[2] for r in rows])
+    artist_mbids = _scoped_artist_mbids(conn, artist_id, rows) if artist_id else None
+    years = mb_years(conn, [r[2] for r in rows], artist_mbids=artist_mbids)
     out = [{"albumId": aid, "title": title, "mbid": mbid, "artistId": arid, "artist": artist, "plays": plays, "vinyl": vinyl, "year": years[mbid]}
            for aid, title, mbid, arid, artist, _ambid, plays, vinyl in rows if mbid in years]
-    out.sort(key=lambda r: (-r["vinyl"], -r["plays"], r["title"]))
+    out.sort(key=lambda r: (-r["plays"], -r["vinyl"], r["title"]))
     return out
 
 
@@ -73,10 +101,17 @@ def preview(conn) -> dict:
     rows = _yearless(conn)
     planned = plan(conn)
     have = {r["albumId"] for r in planned}
-    browsed = {k.split(":", 2)[2] for (k,) in conn.execute("SELECT key FROM mb_cache WHERE key LIKE 'browse:release-groups:%'")}
+    browsed = {k.split(":", 2)[2] for (k,) in conn.execute("SELECT key FROM mb_cache WHERE key GLOB 'browse:release-groups:*'")}
     to_browse = {r[5] for r in rows if r[0] not in have and r[5] and r[5] not in browsed}
-    return {"yearless": len(rows), "count": len(planned), "used": sum(1 for r in planned if r["plays"] or r["vinyl"]),
-            "artistsToLookUp": len(to_browse), "sample": planned[:60]}
+    return {
+        "yearless": len(rows),
+        "yearlessHighPlay": sum(1 for r in rows if r[6] >= 10),
+        "count": len(planned),
+        "highPlayReady": sum(1 for r in planned if r["plays"] >= 10),
+        "used": sum(1 for r in planned if r["plays"] or r["vinyl"]),
+        "artistsToLookUp": len(to_browse),
+        "sample": planned[:100],
+    }
 
 
 def apply(c) -> tuple[list[dict], dict]:
@@ -93,8 +128,9 @@ def lookup_artists(conn, artist_id: int | None = None) -> list[tuple[str, str]]:
     """(artist mbid, name) whose discography browse would answer albums still without a year -- most
     played first."""
     rows = _yearless(conn, artist_id)
-    have = set(mb_years(conn, [r[2] for r in rows]))
-    browsed = {k.split(":", 2)[2] for (k,) in conn.execute("SELECT key FROM mb_cache WHERE key LIKE 'browse:release-groups:%'")}
+    artist_mbids = _scoped_artist_mbids(conn, artist_id, rows) if artist_id else None
+    have = set(mb_years(conn, [r[2] for r in rows], artist_mbids=artist_mbids))
+    browsed = {k.split(":", 2)[2] for (k,) in conn.execute("SELECT key FROM mb_cache WHERE key GLOB 'browse:release-groups:*'")}
     weight = defaultdict(int)
     names = {}
     for _aid, _title, mbid, _arid, artist, artist_mbid, plays, vinyl in rows:
@@ -125,7 +161,7 @@ def sweep(limit: int, log, progress, cancelled, artist_id: int | None = None) ->
         progress(len(artists), len(artists))
         if artist_id:   # one artist: the odd album the browse missed (another artist's credit) gets its own lookup
             rows = _yearless(conn, artist_id)
-            have = set(mb_years(conn, [r[2] for r in rows]))
+            have = set(mb_years(conn, [r[2] for r in rows], artist_mbids=_scoped_artist_mbids(conn, artist_id, rows)))
             for r in [r for r in rows if r[2] not in have][:20]:
                 if cancelled():
                     return

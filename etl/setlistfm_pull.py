@@ -63,13 +63,34 @@ def parse_event_date(date_str: str) -> str | None:
     return f"{year}-{month}-{day}"
 
 
-def replace_setlist(conn, setlistfm_id: str) -> None:
-    """Delete any existing copy of this setlist so a re-pull reflects
-    edits on setlist.fm's end instead of leaving stale song rows behind."""
+def upsert_setlist(
+    conn,
+    setlistfm_id: str,
+    artist_id: int,
+    venue_id: int | None,
+    event_date: str,
+    tour_name: str | None,
+    raw_artist: str,
+) -> int:
+    """Update an existing setlist in place (preserving its row id for polymorphic notes) or insert a
+    new one, clearing old setlist_songs so a re-pull reflects edits on setlist.fm."""
     row = conn.execute("SELECT id FROM setlists WHERE setlistfm_id = ?", (setlistfm_id,)).fetchone()
     if row:
-        conn.execute("DELETE FROM setlist_songs WHERE setlist_id = ?", (row[0],))
-        conn.execute("DELETE FROM setlists WHERE id = ?", (row[0],))
+        setlist_id = row[0]
+        conn.execute(
+            "UPDATE setlists SET artist_id = ?, venue_id = ?, event_date = ?, tour_name = ?, raw_artist_text = ? WHERE id = ?",
+            (artist_id, venue_id, event_date, tour_name, raw_artist, setlist_id),
+        )
+        conn.execute("DELETE FROM setlist_songs WHERE setlist_id = ?", (setlist_id,))
+        return setlist_id
+    cur = conn.execute(
+        """
+        INSERT INTO setlists (setlistfm_id, artist_id, venue_id, event_date, tour_name, raw_artist_text)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (setlistfm_id, artist_id, venue_id, event_date, tour_name, raw_artist),
+    )
+    return cur.lastrowid
 
 
 def pull(max_pages: int | None) -> None:
@@ -89,118 +110,119 @@ def pull(max_pages: int | None) -> None:
     imported = 0
     skipped = 0
     songs_linked = 0
+    run_error: str | None = None
 
-    while True:
-        data = fetch_page(session, api_key, username, page)
-        if total_pages is None:
-            total = data.get("total", 0)
-            items_per_page = data.get("itemsPerPage", 20) or 20
-            total_pages = max(1, math.ceil(total / items_per_page))
-            print(f"Total attended setlists: {total} across {total_pages} pages")
+    try:
+        while True:
+            data = fetch_page(session, api_key, username, page)
+            if total_pages is None:
+                total = data.get("total", 0)
+                items_per_page = data.get("itemsPerPage", 20) or 20
+                total_pages = max(1, math.ceil(total / items_per_page))
+                print(f"Total attended setlists: {total} across {total_pages} pages")
 
-        setlists = data.get("setlist", [])
-        if isinstance(setlists, dict):
-            setlists = [setlists]
+            setlists = data.get("setlist", [])
+            if isinstance(setlists, dict):
+                setlists = [setlists]
 
-        for sl in setlists:
-            conn.execute("INSERT INTO staging_setlistfm_rows (raw_json) VALUES (?)", (json.dumps(sl),))
+            for sl in setlists:
+                raw_str = json.dumps(sl)
+                if not conn.execute("SELECT 1 FROM staging_setlistfm_rows WHERE raw_json = ? LIMIT 1", (raw_str,)).fetchone():
+                    conn.execute("INSERT INTO staging_setlistfm_rows (raw_json) VALUES (?)", (raw_str,))
 
-            setlistfm_id = sl.get("id")
-            raw_artist = (sl.get("artist", {}).get("name") or "").strip()
-            event_date = parse_event_date(sl.get("eventDate", ""))
-            if not setlistfm_id or not raw_artist or not event_date:
-                skipped += 1
-                continue
+                setlistfm_id = sl.get("id")
+                raw_artist = (sl.get("artist", {}).get("name") or "").strip()
+                event_date = parse_event_date(sl.get("eventDate", ""))
+                if not setlistfm_id or not raw_artist or not event_date:
+                    skipped += 1
+                    continue
 
-            artist_mbid = sl.get("artist", {}).get("mbid") or None
-            artist_id = get_or_create_artist(conn, artist_cache, raw_artist, mbid=artist_mbid, source="setlistfm")
+                artist_mbid = sl.get("artist", {}).get("mbid") or None
+                artist_id = get_or_create_artist(conn, artist_cache, raw_artist, mbid=artist_mbid, source="setlistfm")
 
-            venue = sl.get("venue", {}) or {}
-            city = venue.get("city", {}) or {}
-            venue_id = get_or_create_venue(
-                conn,
-                venue_cache,
-                setlistfm_id=venue.get("id"),
-                name=venue.get("name"),
-                city=city.get("name"),
-                state=city.get("state"),
-                country=(city.get("country") or {}).get("name"),
-            )
+                venue = sl.get("venue", {}) or {}
+                city = venue.get("city", {}) or {}
+                venue_id = get_or_create_venue(
+                    conn,
+                    venue_cache,
+                    setlistfm_id=venue.get("id"),
+                    name=venue.get("name"),
+                    city=city.get("name"),
+                    state=city.get("state"),
+                    country=(city.get("country") or {}).get("name"),
+                )
 
-            tour = sl.get("tour") or {}
-            tour_name = (tour.get("name") or "").strip() or None
+                tour = sl.get("tour") or {}
+                tour_name = (tour.get("name") or "").strip() or None
 
-            replace_setlist(conn, setlistfm_id)
-            cur = conn.execute(
-                """
-                INSERT INTO setlists (setlistfm_id, artist_id, venue_id, event_date, tour_name, raw_artist_text)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (setlistfm_id, artist_id, venue_id, event_date, tour_name, raw_artist),
-            )
-            setlist_id = cur.lastrowid
+                setlist_id = upsert_setlist(conn, setlistfm_id, artist_id, venue_id, event_date, tour_name, raw_artist)
 
-            position = 0
-            for set_block in (sl.get("sets", {}) or {}).get("set", []):
-                is_encore = bool(set_block.get("encore"))
-                set_name = set_block.get("name") or ("Encore" if is_encore else None)
-                for song in set_block.get("song", []):
-                    song_name = (song.get("name") or "").strip()
-                    if not song_name:
-                        continue  # tape/intro entries with no actual song name
-                    position += 1
+                position = 0
+                for set_block in (sl.get("sets", {}) or {}).get("set", []):
+                    is_encore = bool(set_block.get("encore"))
+                    set_name = set_block.get("name") or ("Encore" if is_encore else None)
+                    for song in set_block.get("song", []):
+                        song_name = (song.get("name") or "").strip()
+                        if not song_name:
+                            continue  # tape/intro entries with no actual song name
+                        position += 1
 
-                    cover = song.get("cover")
-                    if cover:
-                        cover_artist_name = (cover.get("name") or "").strip()
-                        cover_artist_mbid = cover.get("mbid") or None
-                        song_artist_id = (
-                            get_or_create_artist(conn, artist_cache, cover_artist_name, mbid=cover_artist_mbid, source="setlistfm")
-                            if cover_artist_name
-                            else artist_id
+                        cover = song.get("cover")
+                        if cover:
+                            cover_artist_name = (cover.get("name") or "").strip()
+                            cover_artist_mbid = cover.get("mbid") or None
+                            song_artist_id = (
+                                get_or_create_artist(conn, artist_cache, cover_artist_name, mbid=cover_artist_mbid, source="setlistfm")
+                                if cover_artist_name
+                                else artist_id
+                            )
+                            is_cover = 1
+                        else:
+                            cover_artist_name = None
+                            song_artist_id = artist_id
+                            is_cover = 0
+
+                        # A cover a human re-linked to the band's OWN recording (maintenance > Songs):
+                        # honour that for this performer only, before falling back to the original artist.
+                        relinked = conn.execute(
+                            "SELECT a.canonical_id FROM alias_overrides a JOIN songs s ON s.id = a.canonical_id "
+                            "WHERE a.source = 'setlistfm' AND a.canonical_type = 'song' AND a.source_key = ?",
+                            (f"cover:{artist_id}:{song_name.lower()}",),
+                        ).fetchone() if is_cover else None
+                        song_id = relinked[0] if relinked else get_or_create_song(conn, song_cache, song_artist_id, song_name, source="setlistfm")
+                        songs_linked += 1
+                        conn.execute(
+                            """
+                            INSERT INTO setlist_songs (
+                                setlist_id, song_id, position, set_name,
+                                is_cover, cover_of_artist_text, raw_song_text
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (setlist_id, song_id, position, set_name, is_cover, cover_artist_name, song_name),
                         )
-                        is_cover = 1
-                    else:
-                        cover_artist_name = None
-                        song_artist_id = artist_id
-                        is_cover = 0
+                imported += 1
 
-                    # A cover a human re-linked to the band's OWN recording (maintenance > Songs):
-                    # honour that for this performer only, before falling back to the original artist.
-                    relinked = conn.execute(
-                        "SELECT a.canonical_id FROM alias_overrides a JOIN songs s ON s.id = a.canonical_id "
-                        "WHERE a.source = 'setlistfm' AND a.canonical_type = 'song' AND a.source_key = ?",
-                        (f"cover:{artist_id}:{song_name.lower()}",),
-                    ).fetchone() if is_cover else None
-                    song_id = relinked[0] if relinked else get_or_create_song(conn, song_cache, song_artist_id, song_name, source="setlistfm")
-                    songs_linked += 1
-                    conn.execute(
-                        """
-                        INSERT INTO setlist_songs (
-                            setlist_id, song_id, position, set_name,
-                            is_cover, cover_of_artist_text, raw_song_text
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (setlist_id, song_id, position, set_name, is_cover, cover_artist_name, song_name),
-                    )
-            imported += 1
+            conn.commit()
+            print(f"  page {page}/{total_pages}: {imported} setlists so far")
 
-        conn.commit()
-        print(f"  page {page}/{total_pages}: {imported} setlists so far")
-
-        if page >= total_pages:
-            break
-        if max_pages and page >= max_pages:
-            print(f"Stopping early at --max-pages={max_pages}")
-            break
-        page += 1
-        time.sleep(REQUEST_DELAY_SECONDS)
-
-    summary = {"imported": imported, "songEntries": songs_linked, "skipped": skipped}
-    if run_id is not None:
-        summary["events"] = dict(conn.execute("SELECT kind, count(*) FROM import_events WHERE run_id = ? GROUP BY kind", (run_id,)).fetchall())
-    finish_import_run(conn, summary)
-    conn.close()
+            if page >= total_pages:
+                break
+            if max_pages and page >= max_pages:
+                print(f"Stopping early at --max-pages={max_pages}")
+                break
+            page += 1
+            time.sleep(REQUEST_DELAY_SECONDS)
+    except Exception as exc:
+        run_error = str(exc)
+        raise
+    finally:
+        summary = {"imported": imported, "songEntries": songs_linked, "skipped": skipped}
+        if run_error:
+            summary["error"] = run_error
+        if run_id is not None:
+            summary["events"] = dict(conn.execute("SELECT kind, count(*) FROM import_events WHERE run_id = ? GROUP BY kind", (run_id,)).fetchall())
+        finish_import_run(conn, summary)
+        conn.close()
     print(f"Done. Imported {imported} setlists ({songs_linked} song entries), skipped {skipped}.")
     if summary.get("events"):
         print("For review (maintenance > Inbox): " + ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(summary["events"].items())))

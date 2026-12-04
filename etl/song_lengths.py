@@ -30,13 +30,12 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "maintenance"))
 from common import connect, load_env  # noqa: E402
-from titles import split_title, track_key  # noqa: E402
+from titles import track_key, variant_tags  # noqa: E402
 
 LB_METADATA_URL = "https://api.listenbrainz.org/1/metadata/recording/"
 LB_GAP = 1.05                          # ListenBrainz asks for <= 1 request per second
 LB_BATCH = 50                          # MBIDs per request
 UA = {"User-Agent": "MusicCompanion/1.0 (https://github.com/mjhadfield/music-companion)"}
-VARIANTS = {"live", "demo", "remix", "edit", "acoustic", "instrumental", "version"}
 
 
 def _secs(duration: str) -> int | None:
@@ -54,7 +53,7 @@ def _secs(duration: str) -> int | None:
 
 
 def _variant(title: str) -> bool:
-    return bool(split_title(title)[1] & VARIANTS)
+    return bool(variant_tags(title))
 
 
 def from_tracklists(conn) -> dict[str, int]:

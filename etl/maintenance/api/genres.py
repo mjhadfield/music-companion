@@ -398,7 +398,7 @@ def fill_status(req):
     if job:
         out["job"] = {"jobId": job[0], **job[1]}
     with read_conn() as c:
-        out["cache"] = {k: c.execute(f"SELECT count(*) FROM mb_cache WHERE key LIKE '{k}:%'").fetchone()[0]
+        out["cache"] = {k: c.execute("SELECT count(*) FROM mb_cache WHERE key GLOB ?", (f"{k}:*",)).fetchone()[0]
                         for k in ("browse:rg-genres", "resolve:release-group", "lookup:release-genres", "lookup:rg-genres", "lookup:artist-genres")}
         row = c.execute("SELECT id, created_at FROM batches WHERE actions_json LIKE '%genreFill%' AND undone_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
         out["lastApplied"] = {"batchId": row[0], "at": row[1]} if row else None
